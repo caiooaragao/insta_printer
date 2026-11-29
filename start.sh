@@ -60,4 +60,6 @@ fi
 
 echo "Subindo em http://127.0.0.1:${PORT}"
 docker run -d "${run_args[@]}" "$NAME"
-docker logs -f "$NAME"
+sleep 1
+docker logs "$NAME" || true
+echo "Rodando em segundo plano. Para acompanhar: docker logs -f ${NAME}"
