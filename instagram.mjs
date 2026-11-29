@@ -1,9 +1,12 @@
+import { readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
+loadDotEnv(ROOT);
+
 const IG_EPOCH = 1314220021721n;
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const MAX_POSTS = Number(process.env.MAX_POSTS || 60);
@@ -111,7 +114,8 @@ export async function printProfilePosts({ profileUrl, since, until, outDir, onUp
   let browser;
   let context;
   try {
-    browser = await launchBrowser();
+    const proxy = buildProxy();
+    browser = await launchBrowser(proxy);
     context = await browser.newContext({
       viewport: { width: 720, height: 1100 },
       deviceScaleFactor: 2,
@@ -119,8 +123,10 @@ export async function printProfilePosts({ profileUrl, since, until, outDir, onUp
       timezoneId: 'America/Sao_Paulo',
       userAgent: UA,
       colorScheme: 'dark',
+      ...(proxy ? { proxy: playwrightProxy(proxy) } : {}),
     });
     const page = await context.newPage();
+    const api = context.request;
 
     state.phase = 'scanning';
     state.message = `Lendo o perfil @${username}…`;
@@ -162,7 +168,7 @@ export async function printProfilePosts({ profileUrl, since, until, outDir, onUp
       touch();
       try {
         const fileName = `${post.date}_${post.shortcode}.png`;
-        const saved = await shootPost(shotPage, post, username, path.join(outDir, fileName));
+        const saved = await shootPost(shotPage, post, username, path.join(outDir, fileName), api);
         if (saved) card.image = `/prints/${username}/${fileName}?v=${Date.now()}`;
         else card.error = 'Não deu para montar o print desse post.';
       } catch (error) {
@@ -242,18 +248,94 @@ function embedUrl(post) {
   return `https://www.instagram.com/${kind}/${post.shortcode}/embed/captioned/`;
 }
 
-async function launchBrowser() {
+async function launchBrowser(proxy) {
   try {
-    return await chromium.launch({
+    const options = {
       headless: process.env.HEADLESS !== '0',
       args: [
         '--disable-blink-features=AutomationControlled',
         '--no-first-run',
         '--disable-dev-shm-usage',
       ],
-    });
+    };
+    if (proxy) {
+      options.proxy = playwrightProxy(proxy);
+      console.log(`Proxy residencial: ${proxy.server} (${proxy.label})`);
+    }
+    return await chromium.launch(options);
   } catch (error) {
     throw friendlyBrowserError(error);
+  }
+}
+
+export function proxyStatus() {
+  const proxy = buildProxy(false);
+  if (!proxy) return { enabled: false };
+  return { enabled: true, server: proxy.server, country: proxy.country };
+}
+
+function buildProxy(withSession = true) {
+  const login = String(process.env.PROXY_USERNAME || process.env.PROXY_USER || '').trim();
+  const password = String(process.env.PROXY_PASSWORD || process.env.PROXY_PASS || '');
+  if (!login || !password) return null;
+
+  const country = String(process.env.PROXY_COUNTRY || 'us').trim().toLowerCase();
+  const username = login.includes('__')
+    ? login
+    : withSession
+      ? `${login}__cr.${country};sessid.${randomSessionId()}`
+      : `${login}__cr.${country}`;
+
+  return {
+    server: normalizeProxyServer(process.env.PROXY_SERVER),
+    username,
+    password,
+    country,
+    label: `residencial DataImpulse, país ${country}`,
+  };
+}
+
+function playwrightProxy(proxy) {
+  return {
+    server: proxy.server,
+    username: proxy.username,
+    password: proxy.password,
+    bypass: 'localhost,127.0.0.1',
+  };
+}
+
+function normalizeProxyServer(raw) {
+  const value = String(raw || 'http://gw.dataimpulse.com:823').trim();
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return value;
+  return `http://${value}`;
+}
+
+function randomSessionId() {
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function loadDotEnv(root) {
+  let text;
+  try {
+    text = readFileSync(path.join(root, '.env'), 'utf8');
+  } catch {
+    return;
+  }
+  for (const raw of text.split('\n')) {
+    const line = raw.replace(/\r$/, '').trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = line.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!match) continue;
+    const key = match[1];
+    if (process.env[key] != null && process.env[key] !== '') continue;
+    let value = match[2];
+    if (
+      (value.startsWith('"') && value.endsWith('"'))
+      || (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    process.env[key] = value;
   }
 }
 
@@ -264,6 +346,9 @@ function friendlyBrowserError(error) {
   }
   if (/Executable doesn't exist|browserType.launch|playwright install/i.test(message)) {
     return new Error('O Chromium do Playwright não está instalado. No servidor: npx playwright install chromium');
+  }
+  if (/ERR_PROXY|ERR_TUNNEL|407|proxy authentication|Proxy responded/i.test(message)) {
+    return new Error('Não consegui autenticar no proxy residencial. Confira PROXY_USERNAME e PROXY_PASSWORD no .env.');
   }
   return error;
 }
@@ -424,8 +509,8 @@ async function dismissPopups(page) {
   }
 }
 
-async function shootPost(page, post, username, file) {
-  const html = await fetchEmbedHtml(post);
+async function shootPost(page, post, username, file, api) {
+  const html = await fetchEmbedHtml(post, api);
   if (html && /EmbeddedMedia|EmbedFrame|Embed /.test(html)) {
     const extra = extraShortcodes(html, post.shortcode);
     if (extra.length) console.log('mais urls no embed', post.shortcode, extra.join(','));
@@ -445,7 +530,7 @@ async function shootPost(page, post, username, file) {
 
   const parsed = html ? parseEmbed(html, username) : null;
   if (parsed?.image) {
-    const image = await fetchBinary(parsed.image);
+    const image = await fetchBinary(parsed.image, api);
     if (image) {
       await page.setContent(cardHtml({
         username: parsed.username || username,
@@ -481,14 +566,14 @@ async function screenshotEmbed(page, file) {
   return true;
 }
 
-async function fetchEmbedHtml(post) {
+async function fetchEmbedHtml(post, api) {
   const urls = [embedUrl(post)];
   if (post.kind === 'reel') urls.push(`https://www.instagram.com/p/${post.shortcode}/embed/captioned/`);
   else urls.push(`https://www.instagram.com/reel/${post.shortcode}/embed/captioned/`);
 
   for (const url of urls) {
     try {
-      const response = await fetch(url, {
+      const response = await api.get(url, {
         headers: {
           'User-Agent': UA,
           Accept: 'text/html,application/xhtml+xml',
@@ -498,9 +583,10 @@ async function fetchEmbedHtml(post) {
           'Sec-Fetch-Site': 'cross-site',
           Referer: 'https://about.instagram.com/',
         },
-        redirect: 'follow',
+        timeout: 30000,
+        maxRedirects: 5,
       });
-      if (!response.ok) continue;
+      if (!response.ok()) continue;
       const html = await response.text();
       if (/EmbeddedMedia|EmbedFrame/.test(html)) return html;
     } catch (error) {
@@ -543,18 +629,19 @@ function decodeHtml(value) {
   return value.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#064;/g, '@');
 }
 
-async function fetchBinary(url) {
+async function fetchBinary(url, api) {
   try {
-    const response = await fetch(url, {
+    const response = await api.get(url, {
       headers: {
         'User-Agent': UA,
         Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
         Referer: 'https://www.instagram.com/',
       },
+      timeout: 30000,
     });
-    if (!response.ok) return null;
-    const bytes = Buffer.from(await response.arrayBuffer());
-    const type = response.headers.get('content-type') || 'image/jpeg';
+    if (!response.ok()) return null;
+    const bytes = Buffer.from(await response.body());
+    const type = response.headers()['content-type'] || 'image/jpeg';
     return { bytes, type };
   } catch {
     return null;

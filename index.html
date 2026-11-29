@@ -233,9 +233,12 @@
       align-items: stretch;
     }
 
-    .card {
+    .card, .card-slot {
       position: relative;
       width: 176px;
+    }
+
+    .card {
       overflow: hidden;
       background: var(--card);
       border: 1px solid var(--line);
@@ -244,10 +247,49 @@
       cursor: grab;
       user-select: none;
       touch-action: none;
+      transform-origin: center center;
     }
 
     .card:active { cursor: grabbing; }
-    .card.dragging { opacity: 0.4; }
+
+    .card.dragging {
+      z-index: 50;
+      overflow: visible;
+      cursor: grabbing;
+      margin: 0;
+      pointer-events: none;
+      box-shadow:
+        0 28px 48px rgba(46, 18, 63, 0.28),
+        0 10px 18px rgba(46, 18, 63, 0.12);
+    }
+
+    .card.dragging-lift {
+      animation:
+        card-jump 0.34s cubic-bezier(.2, 1.45, .32, 1) forwards,
+        card-float 1.5s ease-in-out 0.34s infinite;
+    }
+
+    .card.dragging-drop {
+      animation: none;
+      z-index: 40;
+    }
+
+    .card-slot {
+      box-sizing: border-box;
+      border: 2px dashed var(--light);
+      border-radius: 16px;
+      background: color-mix(in srgb, var(--lavender) 55%, white);
+    }
+
+    @keyframes card-jump {
+      from { transform: translateY(0) scale(1) rotate(0deg); }
+      to { transform: translateY(-22px) scale(1.08) rotate(-2.4deg); }
+    }
+
+    @keyframes card-float {
+      0%, 100% { transform: translateY(-22px) scale(1.08) rotate(-2.4deg); }
+      50% { transform: translateY(-32px) scale(1.1) rotate(-1.2deg); }
+    }
 
     .card img {
       display: block;
@@ -303,28 +345,13 @@
       line-height: 1.5;
     }
 
-    .gate, .ig-login {
+    .gate {
       margin-top: 28px;
       padding: 18px;
       background: var(--card);
       border: 1px solid var(--line);
       border-radius: 18px;
       box-shadow: var(--shadow);
-    }
-
-    .ig-login img {
-      display: block;
-      width: 100%;
-      max-height: 420px;
-      object-fit: contain;
-      margin: 12px 0 16px;
-      background: #111;
-      border-radius: 12px;
-    }
-
-    .ig-fields {
-      display: grid;
-      gap: 12px;
     }
 
     @media (max-width: 860px) {
@@ -412,16 +439,6 @@
     const statusText = document.querySelector('#status-text');
     const loading = document.querySelector('#loading');
     const loadingDetail = document.querySelector('#loading-detail');
-    const igLogin = document.querySelector('#ig-login');
-    const igLoginCopy = document.querySelector('#ig-login-copy');
-    const igFrame = document.querySelector('#ig-frame');
-    const igUserFields = document.querySelector('#ig-user-fields');
-    const igCodeFields = document.querySelector('#ig-code-fields');
-    const igUser = document.querySelector('#ig-user');
-    const igPass = document.querySelector('#ig-pass');
-    const igCode = document.querySelector('#ig-code');
-    const igSubmit = document.querySelector('#ig-submit');
-    const igCodeSubmit = document.querySelector('#ig-code-submit');
     const toolbar = document.querySelector('#toolbar');
     const folder = document.querySelector('#folder');
     const results = document.querySelector('#results');
@@ -433,7 +450,6 @@
     const fileNote = document.querySelector('#file-note');
 
     let username = '';
-    let jobId = '';
     let polling = 0;
     let showedGallery = false;
     let dragging = null;
@@ -476,12 +492,6 @@
       }
     });
 
-    igSubmit.addEventListener('click', () => sendInstagramLogin({
-      username: igUser.value,
-      password: igPass.value,
-    }));
-    igCodeSubmit.addEventListener('click', () => sendInstagramLogin({ code: igCode.value }));
-
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       if (location.protocol === 'file:') {
@@ -512,7 +522,6 @@
         });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || 'Não consegui começar.');
-        jobId = data.id;
         poll(data.id);
       } catch (error) {
         hideLoading();
@@ -534,34 +543,124 @@
 
     results.addEventListener('pointerdown', (event) => {
       const card = event.target.closest('.card');
-      if (!card || event.button !== 0 || event.target.closest('.close')) return;
+      if (!card || event.button !== 0 || event.target.closest('.close') || dragging) return;
       event.preventDefault();
-      dragging = card;
-      card.classList.add('dragging');
-      try { card.setPointerCapture(event.pointerId); } catch { /* o arraste segue pelos eventos que borbulham */ }
+      startDrag(event, card);
     });
 
     results.addEventListener('dragstart', (event) => event.preventDefault());
 
-    results.addEventListener('pointermove', (event) => {
+    window.addEventListener('pointermove', (event) => {
       if (!dragging) return;
-      const siblings = [...results.querySelectorAll('.card:not(.dragging)')];
-      const next = siblings.find((child) => {
-        const box = child.getBoundingClientRect();
-        const sameRow = event.clientY >= box.top && event.clientY <= box.bottom;
-        if (sameRow) return event.clientX < box.left + box.width / 2;
-        return event.clientY < box.top + box.height / 2;
-      });
-      if (next && next !== dragging.nextElementSibling) results.insertBefore(dragging, next);
-      else if (!next && results.lastElementChild !== dragging) results.append(dragging);
-    });
+      event.preventDefault();
+      moveDrag(event.clientX, event.clientY);
+    }, { passive: false });
 
-    const stopDrag = () => {
-      dragging?.classList.remove('dragging');
+    window.addEventListener('pointerup', stopDrag);
+    window.addEventListener('pointercancel', stopDrag);
+
+    function startDrag(event, card) {
+      const rect = card.getBoundingClientRect();
+      const slot = document.createElement('div');
+      slot.className = 'card-slot';
+      slot.style.height = `${rect.height}px`;
+      card.after(slot);
+
+      dragging = {
+        card,
+        slot,
+        pointerId: event.pointerId,
+        offsetX: event.clientX - rect.left,
+        offsetY: event.clientY - rect.top,
+      };
+
+      card.classList.add('dragging');
+      Object.assign(card.style, {
+        position: 'fixed',
+        left: `${rect.left}px`,
+        top: `${rect.top}px`,
+        width: `${rect.width}px`,
+        height: `${rect.height}px`,
+      });
+      try { card.setPointerCapture(event.pointerId); } catch { /* o pointer segue no window */ }
+      requestAnimationFrame(() => {
+        if (dragging?.card === card) card.classList.add('dragging-lift');
+      });
+    }
+
+    function moveDrag(x, y) {
+      const { card, slot } = dragging;
+      card.style.left = `${x - dragging.offsetX}px`;
+      card.style.top = `${y - dragging.offsetY}px`;
+
+      const items = [...results.querySelectorAll('.card:not(.dragging), .card-slot')];
+      const next = items.find((item) => {
+        const box = item.getBoundingClientRect();
+        const sameRow = y >= box.top - 10 && y <= box.bottom + 10;
+        if (sameRow) return x < box.left + box.width / 2;
+        return y < box.top + box.height / 2;
+      });
+      if (next === slot) return;
+      if (!next && results.lastElementChild === slot) return;
+      if (next && slot.nextElementSibling === next) return;
+
+      flipLayout(() => {
+        if (next) results.insertBefore(slot, next);
+        else results.append(slot);
+      });
+    }
+
+    function flipLayout(mutate) {
+      const nodes = [...results.querySelectorAll('.card:not(.dragging), .card-slot')];
+      const first = new Map(nodes.map((node) => [node, node.getBoundingClientRect()]));
+      mutate();
+      for (const node of nodes) {
+        const last = node.getBoundingClientRect();
+        const prev = first.get(node);
+        if (!prev) continue;
+        const dx = prev.left - last.left;
+        const dy = prev.top - last.top;
+        if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
+        node.style.transition = 'none';
+        node.style.transform = `translate(${dx}px, ${dy}px)`;
+        node.getBoundingClientRect();
+        node.style.transition = 'transform 0.48s cubic-bezier(.22,.82,.2,1)';
+        node.style.transform = '';
+      }
+    }
+
+    function stopDrag() {
+      if (!dragging) return;
+      const { card, slot } = dragging;
       dragging = null;
-    };
-    results.addEventListener('pointerup', stopDrag);
-    results.addEventListener('pointercancel', stopDrag);
+      card.classList.remove('dragging-lift');
+      card.classList.add('dragging-drop');
+
+      const from = card.getBoundingClientRect();
+      slot.replaceWith(card);
+      card.classList.remove('dragging');
+      Object.assign(card.style, {
+        position: '',
+        left: '',
+        top: '',
+        width: '',
+        height: '',
+      });
+
+      const last = card.getBoundingClientRect();
+      card.style.transition = 'none';
+      card.style.transform = `translate(${from.left - last.left}px, ${from.top - last.top}px) scale(1.08) rotate(-2.4deg)`;
+      card.getBoundingClientRect();
+      card.style.transition = 'transform 0.38s cubic-bezier(.2,.9,.22,1)';
+      card.style.transform = '';
+      const finish = () => {
+        card.classList.remove('dragging-drop');
+        card.style.transition = '';
+        card.style.transform = '';
+      };
+      card.addEventListener('transitionend', finish, { once: true });
+      window.setTimeout(finish, 500);
+    }
 
     reveal.addEventListener('click', async () => {
       if (!username) return;
@@ -590,41 +689,8 @@
       }, 700);
     }
 
-    async function sendInstagramLogin(payload) {
-      if (!jobId) return;
-      igSubmit.disabled = true;
-      igCodeSubmit.disabled = true;
-      try {
-        const response = await fetch(`/api/jobs/${jobId}/login`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(data.error || 'Não consegui enviar o login.');
-        igPass.value = '';
-        igCode.value = '';
-      } catch (error) {
-        showStatus(error.message, 'bad');
-      } finally {
-        igSubmit.disabled = false;
-        igCodeSubmit.disabled = false;
-      }
-    }
-
     function render(job) {
       username = job.username || '';
-      if (job.phase === 'login' || job.phase === 'challenge') {
-        hideLoading();
-        igLogin.hidden = false;
-        igLoginCopy.textContent = job.message || 'A sessão fica só neste servidor.';
-        igUserFields.hidden = job.phase !== 'login';
-        igCodeFields.hidden = job.phase !== 'challenge';
-        if (job.frameAt) igFrame.src = `/api/jobs/${job.id}/frame?t=${job.frameAt}`;
-        return;
-      }
-
-      igLogin.hidden = true;
       const finished = job.phase === 'done' || job.phase === 'error';
       if (!finished) {
         showLoading(job.message || 'Isso pode levar alguns minutos.');

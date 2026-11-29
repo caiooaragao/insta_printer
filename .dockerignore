@@ -5,3 +5,6 @@ node_modules
 prints
 .DS_Store
 .export-check
+.env
+.env.*
+!.env.example

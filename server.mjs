@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AlignmentType, Document, ImageRun, Packer, Paragraph } from 'docx';
 import { PDFDocument } from 'pdf-lib';
-import { assertShortcodeDates, parseProfileUrl, printProfilePosts, assertRange } from './instagram.mjs';
+import { assertShortcodeDates, parseProfileUrl, printProfilePosts, assertRange, proxyStatus } from './instagram.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 const INDEX = path.join(ROOT, 'index.html');
@@ -84,6 +84,12 @@ const server = createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   const shown = HOST === '0.0.0.0' ? '0.0.0.0' : HOST;
   console.log(`Servidor em http://${shown}:${PORT}`);
+  const proxy = proxyStatus();
+  if (proxy.enabled) {
+    console.log(`Proxy residencial DataImpulse: ${proxy.server} (país ${proxy.country})`);
+  } else {
+    console.warn('Sem PROXY_USERNAME/PROXY_PASSWORD. O Instagram vê o IP desta máquina, não o proxy dos EUA.');
+  }
   if (!APP_PASSWORD) {
     console.warn('APP_PASSWORD não definido. Qualquer um com a URL pode disparar buscas neste servidor.');
   }
