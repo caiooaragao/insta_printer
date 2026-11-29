@@ -117,6 +117,7 @@ export async function printProfilePosts({ profileUrl, since, until, outDir, onUp
   let context;
   let loggedIn = false;
   try {
+    await waitForInstagramLogin();
     const opened = await openInstagram(state, touch);
     browser = opened.browser;
     context = opened.context;
@@ -255,6 +256,57 @@ function publicPostUrl(post) {
 function embedUrl(post) {
   const kind = post.kind === 'reel' ? 'reel' : 'p';
   return `https://www.instagram.com/${kind}/${post.shortcode}/embed/captioned/`;
+}
+
+let pendingLogin = null;
+
+export function warmInstagramSession() {
+  if (!igCredentials()) return Promise.resolve(false);
+  if (!pendingLogin) {
+    pendingLogin = runInstagramWarmup().finally(() => {
+      pendingLogin = null;
+    });
+  }
+  return pendingLogin;
+}
+
+function waitForInstagramLogin() {
+  return pendingLogin || Promise.resolve(false);
+}
+
+async function runInstagramWarmup() {
+  const state = {
+    phase: 'opening',
+    message: 'Entrando no Instagram…',
+    username: '',
+    folder: '',
+    posts: [],
+    approveWaitMs: approveWaitMs(),
+  };
+  let lastMessage = '';
+  const touch = () => {
+    if (!state.message || state.message === lastMessage) return;
+    lastMessage = state.message;
+    console.log(state.message);
+  };
+  let opened;
+  try {
+    opened = await openInstagram(state, touch);
+    console.log('Instagram logado. As próximas buscas reutilizam essa sessão.');
+    return opened.loggedIn;
+  } catch (error) {
+    console.error(error?.message || error);
+    return false;
+  } finally {
+    await opened?.context?.close().catch(() => {});
+    await opened?.browser?.close().catch(() => {});
+  }
+}
+
+function approveWaitMs() {
+  const raw = Number(process.env.IG_APPROVE_WAIT_MS);
+  if (Number.isFinite(raw) && raw >= 10000) return raw;
+  return 180000;
 }
 
 async function openInstagram(state, touch) {
@@ -468,11 +520,16 @@ async function ensureLoggedIn(page, context, state, touch) {
     throw new Error('O Instagram bloqueou o login por suspeita de automação. Espere alguns minutos e tente de novo.');
   }
   if (!leftLogin || isCheckpointUrl(page.url())) {
+    const waitMs = state.approveWaitMs || approveWaitMs();
+    const minutes = Math.max(1, Math.round(waitMs / 60000));
     state.message = 'O Instagram pediu uma confirmação. Aprove no celular…';
     touch();
-    const approved = await waitForUsableSession(page, context, 50000);
+    console.log(`Aprove o aviso no celular da conta. A espera é de cerca de ${minutes} min.`);
+    console.log('Se pediu um código, no servidor: echo CODIGO > .ig-session/code.txt');
+    console.log('A tela do Instagram fica em .ig-session/checkpoint.png');
+    const approved = await waitForUsableSession(page, context, waitMs);
     if (!approved) {
-      throw new Error('O Instagram pediu confirmação extra (código ou “foi você?”). Aprove no celular, ou apague a pasta .ig-session e tente de novo.');
+      throw new Error('O Instagram pediu confirmação extra (código ou “foi você?”). Aprove no celular, ou grave o código em .ig-session/code.txt. A tela ficou em .ig-session/checkpoint.png.');
     }
   }
 
@@ -487,14 +544,45 @@ async function ensureLoggedIn(page, context, state, touch) {
 
 async function waitForUsableSession(page, context, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
+  let lastNote = 0;
   while (Date.now() < deadline) {
     await dismissPopups(page);
     if (await hasInstagramSession(context) && !isCheckpointUrl(page.url()) && !isLoginPath(page.url())) {
       return true;
     }
+    await applyCheckpointCode(page);
+    if (Date.now() - lastNote > 15000) {
+      await page.screenshot({ path: path.join(SESSION_DIR, 'checkpoint.png') }).catch(() => {});
+      const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      console.log(`Ainda na confirmação do Instagram. Faltam ${left}s. Aprove no celular ou grave o código em .ig-session/code.txt`);
+      lastNote = Date.now();
+    }
     await page.waitForTimeout(1000);
   }
+  await page.screenshot({ path: path.join(SESSION_DIR, 'checkpoint.png') }).catch(() => {});
   return false;
+}
+
+async function applyCheckpointCode(page) {
+  const file = path.join(SESSION_DIR, 'code.txt');
+  if (!existsSync(file)) return;
+  const code = readFileSync(file, 'utf8').trim();
+  if (!/^\d{4,8}$/.test(code)) return;
+  const field = page.locator([
+    'input[name="verificationCode"]',
+    'input[name="security_code"]',
+    'input[autocomplete="one-time-code"]',
+    'input[inputmode="numeric"]',
+  ].join(', ')).first();
+  if (!(await field.isVisible().catch(() => false))) return;
+  const current = await field.inputValue().catch(() => '');
+  if (current === code) return;
+  await field.fill(code).catch(() => {});
+  const button = page.getByRole('button', { name: /confirmar|continuar|enviar|verificar|submit|next|avançar/i }).first();
+  if (await button.isVisible().catch(() => false)) await button.click().catch(() => {});
+  else await page.locator('button[type="submit"]').first().click().catch(() => {});
+  writeFileSync(file, '');
+  console.log('Código enviado ao Instagram.');
 }
 
 function buildProxy(withSession = true, country = proxyCountry()) {

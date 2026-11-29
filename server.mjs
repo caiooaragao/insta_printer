@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { AlignmentType, Document, ImageRun, Packer, Paragraph } from 'docx';
 import { PDFDocument } from 'pdf-lib';
 import sharp from 'sharp';
-import { assertShortcodeDates, parseProfileUrl, printProfilePosts, assertRange, proxyStatus, igAuthStatus } from './instagram.mjs';
+import { assertShortcodeDates, parseProfileUrl, printProfilePosts, assertRange, proxyStatus, igAuthStatus, warmInstagramSession } from './instagram.mjs';
 
 sharp.cache(false);
 
@@ -107,6 +107,7 @@ server.listen(PORT, HOST, () => {
   const ig = igAuthStatus();
   if (ig.enabled) {
     console.log(`Login do Instagram configurado (@${ig.username}). A sessão fica em .ig-session.`);
+    warmInstagramSession().catch((error) => console.error(error));
   } else {
     console.warn('Sem IG_USERNAME/IG_PASSWORD. O Instagram só entrega os posts mais recentes do perfil.');
   }
