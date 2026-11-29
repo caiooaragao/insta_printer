@@ -117,15 +117,11 @@ export async function printProfilePosts({ profileUrl, since, until, outDir, onUp
   let context;
   let loggedIn = false;
   try {
-    const proxy = buildProxy();
-    browser = await launchBrowser(proxy);
-    context = await openContext(browser, proxy);
-    await context.addInitScript(() => {
-      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-    });
-    const page = await context.newPage();
-    const api = context.request;
-    loggedIn = await ensureLoggedIn(page, context, state, touch);
+    const opened = await openInstagram(state, touch);
+    browser = opened.browser;
+    context = opened.context;
+    loggedIn = opened.loggedIn;
+    const { page, api } = opened;
 
     state.phase = 'scanning';
     state.message = `Lendo o perfil @${username}…`;
@@ -261,6 +257,49 @@ function embedUrl(post) {
   return `https://www.instagram.com/${kind}/${post.shortcode}/embed/captioned/`;
 }
 
+async function openInstagram(state, touch) {
+  const plan = proxyAttemptPlan();
+  let lastError;
+  for (let attempt = 0; attempt < plan.length; attempt += 1) {
+    if (attempt > 0) rotateProxySession();
+    const country = plan[attempt];
+    const proxy = buildProxy(true, country);
+    let browser;
+    let context;
+    try {
+      browser = await launchBrowser(proxy);
+      context = await openContext(browser, proxy);
+      await context.addInitScript(() => {
+        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+      });
+      const page = await context.newPage();
+      const loggedIn = await ensureLoggedIn(page, context, state, touch);
+      return { browser, context, page, api: context.request, loggedIn };
+    } catch (error) {
+      await context?.close().catch(() => {});
+      await browser?.close().catch(() => {});
+      lastError = error;
+      const canRotate = error.proxyBlocked && proxy && !proxy.custom && attempt < plan.length - 1;
+      if (!canRotate) {
+        if (error.proxyBlocked && proxy && !proxy.custom) {
+          throw new Error('O Instagram limitou os IPs do proxy. Espere alguns minutos e tente de novo.');
+        }
+        throw error;
+      }
+      const next = plan[attempt + 1];
+      console.log(next === country
+        ? `Instagram limitou o IP (${country}). Tentando outro IP no mesmo país…`
+        : `Instagram limitou o IP (${country}). Tentando ${next}…`);
+      state.phase = 'opening';
+      state.message = next === country
+        ? 'O Instagram limitou esse IP. Tentando outro…'
+        : `O Instagram limitou esse IP. Tentando ${next}…`;
+      touch();
+    }
+  }
+  throw lastError;
+}
+
 async function launchBrowser(proxy) {
   try {
     const options = {
@@ -284,7 +323,7 @@ async function launchBrowser(proxy) {
 export function proxyStatus() {
   const proxy = buildProxy(false);
   if (!proxy) return { enabled: false };
-  return { enabled: true, server: proxy.server, country: proxy.country };
+  return { enabled: true, server: proxy.server, country: proxy.country, anonymous: !proxy.custom };
 }
 
 export function igAuthStatus() {
@@ -381,7 +420,7 @@ async function ensureLoggedIn(page, context, state, touch) {
   touch();
 
   if (await hasInstagramSession(context)) {
-    await page.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await gotoInstagram(page, 'https://www.instagram.com/');
     await page.waitForTimeout(800);
     await dismissPopups(page);
     if (await hasInstagramSession(context) && !isLoginPath(page.url()) && !isCheckpointUrl(page.url())) {
@@ -392,7 +431,7 @@ async function ensureLoggedIn(page, context, state, touch) {
   }
 
   console.log(`Entrando no Instagram como @${credentials.username}…`);
-  await page.goto('https://www.instagram.com/accounts/login/', { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await gotoInstagram(page, 'https://www.instagram.com/accounts/login/');
   await page.waitForTimeout(800);
   await dismissPopups(page);
 
@@ -400,7 +439,7 @@ async function ensureLoggedIn(page, context, state, touch) {
   try {
     await userField.waitFor({ state: 'visible', timeout: 25000 });
   } catch {
-    throw new Error('A tela de login do Instagram não abriu. Confira o proxy e tente de novo.');
+    throw proxyBlockedError('A tela de login do Instagram não abriu. O IP do proxy foi limitado.');
   }
   await userField.fill(credentials.username);
   const passField = page.locator('input[name="password"]').first();
@@ -450,26 +489,74 @@ async function waitForUsableSession(page, context, timeoutMs) {
   return false;
 }
 
-function buildProxy(withSession = true) {
+function buildProxy(withSession = true, country = proxyCountry()) {
   const login = String(process.env.PROXY_USERNAME || process.env.PROXY_USER || '').trim();
   const password = String(process.env.PROXY_PASSWORD || process.env.PROXY_PASS || '');
   if (!login || !password) return null;
 
-  const country = String(process.env.PROXY_COUNTRY || 'us').trim().toLowerCase();
+  const resolved = country || proxyCountry();
+  const custom = login.includes('__');
   const sessionPart = withSession
     ? `;sessid.${igCredentials() ? stableProxySessionId() : randomSessionId()}`
     : '';
-  const username = login.includes('__')
+  const username = custom
     ? login
-    : `${login}__cr.${country}${sessionPart}`;
+    : `${login}__cr.${resolved};anon.1${sessionPart}`;
 
   return {
     server: normalizeProxyServer(process.env.PROXY_SERVER),
     username,
     password,
-    country,
-    label: `residencial DataImpulse, país ${country}`,
+    country: resolved,
+    custom,
+    label: custom
+      ? `residencial DataImpulse, país ${resolved}`
+      : `residencial DataImpulse, país ${resolved}, anônimo`,
   };
+}
+
+function proxyCountry() {
+  const country = String(process.env.PROXY_COUNTRY || 'us').trim().toLowerCase();
+  return /^[a-z]{2}$/.test(country) ? country : 'us';
+}
+
+function proxyAttemptPlan() {
+  const country = proxyCountry();
+  const login = String(process.env.PROXY_USERNAME || process.env.PROXY_USER || '').trim();
+  const password = String(process.env.PROXY_PASSWORD || process.env.PROXY_PASS || '');
+  if (!login || !password || login.includes('__')) return [country];
+  const fallbacks = String(process.env.PROXY_COUNTRIES || 'br,de,gb')
+    .split(/[,;\s]+/)
+    .map((item) => item.trim().toLowerCase())
+    .filter((item) => /^[a-z]{2}$/.test(item) && item !== country);
+  return [country, country, ...fallbacks.slice(0, 2)];
+}
+
+function rotateProxySession() {
+  const id = randomSessionId();
+  mkdirSync(SESSION_DIR, { recursive: true });
+  writeFileSync(PROXY_SESSID_FILE, `${id}\n`);
+  return id;
+}
+
+async function gotoInstagram(page, url) {
+  let response;
+  try {
+    response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  } catch (error) {
+    throw proxyBlockedError(error.message);
+  }
+  const status = response?.status() || 0;
+  if (status === 429 || status === 403) {
+    throw proxyBlockedError(`O Instagram limitou este IP (HTTP ${status}).`);
+  }
+  return response;
+}
+
+function proxyBlockedError(message) {
+  const error = new Error(message);
+  error.proxyBlocked = true;
+  return error;
 }
 
 function playwrightProxy(proxy) {
@@ -518,7 +605,7 @@ function loadDotEnv(root) {
 
 function friendlyBrowserError(error) {
   const message = String(error?.message || error || '');
-  if (/esperar alguns minutos|parada de mostrar|conta é privada|não está disponível|Não consegui ver os posts|Instagram recusou|confirmação extra|tela de login|suspeita de automação|conta do \.env/i.test(message)) {
+  if (/esperar alguns minutos|parada de mostrar|conta é privada|não está disponível|Não consegui ver os posts|Instagram recusou|confirmação extra|tela de login|suspeita de automação|conta do \.env|limitou/i.test(message)) {
     return error;
   }
   if (/Executable doesn't exist|browserType.launch|playwright install/i.test(message)) {

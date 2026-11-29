@@ -100,7 +100,7 @@ server.listen(PORT, HOST, () => {
   console.log(`Servidor em http://${shown}:${PORT}`);
   const proxy = proxyStatus();
   if (proxy.enabled) {
-    console.log(`Proxy residencial DataImpulse: ${proxy.server} (país ${proxy.country})`);
+    console.log(`Proxy residencial DataImpulse: ${proxy.server} (país ${proxy.country}${proxy.anonymous ? ', anônimo' : ''})`);
   } else {
     console.warn('Sem PROXY_USERNAME/PROXY_PASSWORD. O Instagram vê o IP desta máquina, não o proxy dos EUA.');
   }
