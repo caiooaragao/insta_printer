@@ -1,0 +1,762 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Prints do Instagram</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%237E22CE'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,560;9..144,650&family=Outfit:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --primary: #7E22CE;
+      --secondary: #9333EA;
+      --accent: #A855F7;
+      --light: #C084FC;
+      --lavender: #E9D5FF;
+      --dark: #2E123F;
+      --bg: #FAF7FF;
+      --ink: var(--dark);
+      --muted: #6B4A86;
+      --card: #ffffff;
+      --line: var(--lavender);
+      --accent-ink: #FAF7FF;
+      --good: #1d6b43;
+      --bad: #9f1239;
+      --shadow: 0 18px 50px rgba(46, 18, 63, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      color: var(--ink);
+      font-family: Outfit, "Segoe UI", sans-serif;
+      background:
+        radial-gradient(900px 420px at 0% -10%, var(--lavender), transparent 55%),
+        var(--bg);
+    }
+
+    main {
+      width: min(1080px, calc(100% - 32px));
+      margin: 0 auto;
+      padding: 36px 0 72px;
+    }
+
+    .brand {
+      margin: 0 0 8px;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--primary);
+    }
+
+    h1 {
+      margin: 0;
+      font-family: Fraunces, Georgia, serif;
+      font-size: clamp(40px, 6vw, 64px);
+      font-weight: 560;
+      letter-spacing: -0.04em;
+      line-height: 0.95;
+    }
+
+    .lede {
+      max-width: 62ch;
+      margin: 14px 0 0;
+      color: var(--muted);
+      font-size: 17px;
+      line-height: 1.5;
+    }
+
+    form, .status, .toolbar, .shot {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      box-shadow: var(--shadow);
+    }
+
+    form { margin-top: 28px; padding: 18px; }
+
+    .fields {
+      display: grid;
+      grid-template-columns: minmax(0, 1.6fr) minmax(150px, 0.75fr) minmax(150px, 0.75fr);
+      gap: 14px;
+    }
+
+    label {
+      display: grid;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    label span { color: var(--muted); }
+
+    input {
+      width: 100%;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: white;
+      color: var(--ink);
+      font: inherit;
+      font-size: 16px;
+      padding: 13px 14px;
+    }
+
+    input:focus {
+      outline: 2px solid var(--lavender);
+      border-color: var(--secondary);
+    }
+
+    .hint {
+      margin: 10px 2px 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    button {
+      border: 0;
+      border-radius: 12px;
+      background: var(--primary);
+      color: var(--accent-ink);
+      font: inherit;
+      font-weight: 600;
+      padding: 13px 16px;
+      cursor: pointer;
+    }
+
+    button:hover { background: var(--secondary); }
+    button:disabled { cursor: wait; opacity: 0.65; }
+    button.ghost {
+      background: transparent;
+      color: var(--ink);
+      border: 1px solid var(--line);
+    }
+    button.ghost:hover { background: var(--lavender); }
+
+    .submit { width: 100%; margin-top: 14px; }
+
+    .status {
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      margin-top: 16px;
+      padding: 14px 16px;
+      color: var(--ink);
+      line-height: 1.45;
+    }
+
+    .status.bad { color: var(--bad); }
+    .status.ok { color: var(--good); }
+
+    .dot {
+      width: 10px;
+      height: 10px;
+      margin-top: 6px;
+      border-radius: 99px;
+      background: var(--primary);
+      flex: none;
+    }
+
+    .status.busy .dot { animation: pulse 1s ease-in-out infinite; }
+    .status.ok .dot { background: var(--good); }
+    .status.bad .dot { background: var(--bad); }
+
+    @keyframes pulse {
+      50% { opacity: 0.35; }
+    }
+
+    .toolbar {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: center;
+      margin-top: 18px;
+      padding: 12px 14px;
+    }
+
+    .toolbar p { margin: 0; color: var(--muted); font-size: 14px; }
+    .toolbar-copy { display: grid; gap: 4px; }
+    .toolbar-hint { font-size: 13px; }
+    .toolbar div.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+    .loading {
+      display: grid;
+      justify-items: center;
+      gap: 8px;
+      margin-top: 18px;
+      padding: 54px 20px;
+      text-align: center;
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      box-shadow: var(--shadow);
+    }
+
+    .spinner {
+      width: 46px;
+      height: 46px;
+      margin-bottom: 8px;
+      border-radius: 50%;
+      border: 3px solid var(--lavender);
+      border-top-color: var(--primary);
+      animation: spin 0.8s linear infinite;
+    }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .loading-title {
+      margin: 0;
+      font-family: Fraunces, Georgia, serif;
+      font-size: clamp(28px, 4vw, 40px);
+      font-weight: 560;
+      letter-spacing: -0.03em;
+    }
+
+    .loading-detail {
+      margin: 0;
+      max-width: 46ch;
+      color: var(--muted);
+      font-size: 15px;
+      line-height: 1.45;
+    }
+
+    .results {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      margin-top: 18px;
+      align-items: stretch;
+    }
+
+    .card {
+      position: relative;
+      width: 176px;
+      overflow: hidden;
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      box-shadow: var(--shadow);
+      cursor: grab;
+      user-select: none;
+      touch-action: none;
+    }
+
+    .card:active { cursor: grabbing; }
+    .card.dragging { opacity: 0.4; }
+
+    .card img {
+      display: block;
+      width: 100%;
+      height: 220px;
+      object-fit: cover;
+      object-position: top;
+      pointer-events: none;
+      background: var(--lavender);
+    }
+
+    .card-date {
+      margin: 0;
+      padding: 8px 28px 10px 12px;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    button.close {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      z-index: 1;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: white;
+      color: var(--dark);
+      font-size: 18px;
+      line-height: 1;
+      box-shadow: 0 6px 16px rgba(46, 18, 63, 0.14);
+    }
+
+    button.close:hover {
+      background: var(--bad);
+      color: white;
+      border-color: var(--bad);
+    }
+
+    .empty {
+      margin: 18px 0 0;
+      color: var(--muted);
+      font-size: 15px;
+    }
+
+    .file-note {
+      margin: 22px 0 0;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    .gate, .ig-login {
+      margin-top: 28px;
+      padding: 18px;
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      box-shadow: var(--shadow);
+    }
+
+    .ig-login img {
+      display: block;
+      width: 100%;
+      max-height: 420px;
+      object-fit: contain;
+      margin: 12px 0 16px;
+      background: #111;
+      border-radius: 12px;
+    }
+
+    .ig-fields {
+      display: grid;
+      gap: 12px;
+    }
+
+    @media (max-width: 860px) {
+      .fields { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 720px) {
+      .toolbar { grid-template-columns: 1fr; display: grid; }
+      .toolbar div.actions { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="brand">alice helper</p>
+    <h1>Prints do Instagram</h1>
+    <p class="lede">Cole o link do perfil e escolha de qual data até qual data. O script tira o print de cada post e reel nesse período, com o link embaixo.</p>
+
+    <form id="gate" class="gate" hidden>
+      <label>
+        <span>Senha desta página</span>
+        <input id="app-password" type="password" autocomplete="current-password" required>
+      </label>
+      <p class="hint">Protege esta página na VPS. Não é login do Instagram.</p>
+      <button class="submit" type="submit">Entrar</button>
+    </form>
+
+    <form id="form">
+      <div class="fields">
+        <label>
+          <span>Link do perfil</span>
+          <input id="profile" name="profile" type="text" inputmode="url" spellcheck="false" autocomplete="off" placeholder="https://www.instagram.com/aguidavidojeje/?hl=pt-br" required>
+        </label>
+        <label>
+          <span>De (horário de Brasília)</span>
+          <input id="since" name="since" type="date" required>
+        </label>
+        <label>
+          <span>Até (horário de Brasília)</span>
+          <input id="until" name="until" type="date" required>
+        </label>
+      </div>
+      <p class="hint">Entram os posts dessas duas datas, inclusive. Não usa login do Instagram: lista o perfil público e tira o print pelo embed de cada post. Posts muito antigos o Instagram às vezes não mostra.</p>
+      <button class="submit" id="submit" type="submit">Buscar posts e tirar prints</button>
+    </form>
+
+    <div id="status" class="status" hidden>
+      <span class="dot" aria-hidden="true"></span>
+      <p id="status-text"></p>
+    </div>
+
+    <div id="loading" class="loading" hidden>
+      <div class="spinner" aria-hidden="true"></div>
+      <p class="loading-title">Carregando os dados</p>
+      <p id="loading-detail" class="loading-detail"></p>
+    </div>
+
+    <div id="toolbar" class="toolbar" hidden>
+      <div class="toolbar-copy">
+        <p id="folder"></p>
+        <p class="toolbar-hint">Arraste os cards para mudar a ordem. O PDF e o Word saem nessa sequência, um print embaixo do outro.</p>
+      </div>
+      <div class="actions">
+        <button class="ghost" id="copy-all" type="button">Copiar links</button>
+        <button class="ghost" id="reveal" type="button" hidden>Mostrar no Finder</button>
+        <button id="export-pdf" type="button">Baixar PDF</button>
+        <button id="export-docx" type="button">Baixar Word</button>
+      </div>
+    </div>
+
+    <section id="results" class="results" aria-live="polite"></section>
+    <p id="empty" class="empty" hidden>Você apagou todos os prints.</p>
+    <p id="file-note" class="file-note" hidden>Se abrir este arquivo direto do disco, o script não roda. No terminal, dentro da pasta do projeto: <strong>npm start</strong></p>
+  </main>
+
+  <script>
+    const form = document.querySelector('#form');
+    const gate = document.querySelector('#gate');
+    const appPassword = document.querySelector('#app-password');
+    const profileInput = document.querySelector('#profile');
+    const sinceInput = document.querySelector('#since');
+    const untilInput = document.querySelector('#until');
+    const submit = document.querySelector('#submit');
+    const status = document.querySelector('#status');
+    const statusText = document.querySelector('#status-text');
+    const loading = document.querySelector('#loading');
+    const loadingDetail = document.querySelector('#loading-detail');
+    const igLogin = document.querySelector('#ig-login');
+    const igLoginCopy = document.querySelector('#ig-login-copy');
+    const igFrame = document.querySelector('#ig-frame');
+    const igUserFields = document.querySelector('#ig-user-fields');
+    const igCodeFields = document.querySelector('#ig-code-fields');
+    const igUser = document.querySelector('#ig-user');
+    const igPass = document.querySelector('#ig-pass');
+    const igCode = document.querySelector('#ig-code');
+    const igSubmit = document.querySelector('#ig-submit');
+    const igCodeSubmit = document.querySelector('#ig-code-submit');
+    const toolbar = document.querySelector('#toolbar');
+    const folder = document.querySelector('#folder');
+    const results = document.querySelector('#results');
+    const empty = document.querySelector('#empty');
+    const copyAll = document.querySelector('#copy-all');
+    const reveal = document.querySelector('#reveal');
+    const exportPdf = document.querySelector('#export-pdf');
+    const exportDocx = document.querySelector('#export-docx');
+    const fileNote = document.querySelector('#file-note');
+
+    let username = '';
+    let jobId = '';
+    let polling = 0;
+    let showedGallery = false;
+    let dragging = null;
+
+    const today = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    sinceInput.max = today;
+    untilInput.max = today;
+    untilInput.value = today;
+
+    if (location.protocol === 'file:') fileNote.hidden = false;
+
+    fetch('/api/config').then(async (response) => {
+      const data = await response.json().catch(() => ({}));
+      reveal.hidden = !data.reveal;
+      if (data.auth && !data.unlocked) {
+        gate.hidden = false;
+        form.hidden = true;
+      }
+    }).catch(() => {});
+
+    gate.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      try {
+        const response = await fetch('/api/access', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: appPassword.value }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || 'Senha incorreta.');
+        gate.hidden = true;
+        form.hidden = false;
+      } catch (error) {
+        showStatus(error.message, 'bad');
+      }
+    });
+
+    igSubmit.addEventListener('click', () => sendInstagramLogin({
+      username: igUser.value,
+      password: igPass.value,
+    }));
+    igCodeSubmit.addEventListener('click', () => sendInstagramLogin({ code: igCode.value }));
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (location.protocol === 'file:') {
+        showStatus('Abra a página com npm start, não pelo arquivo solto.', 'bad');
+        return;
+      }
+      if (untilInput.value < sinceInput.value) {
+        showStatus('A data final precisa ser igual ou posterior à inicial.', 'bad');
+        return;
+      }
+      submit.disabled = true;
+      submit.textContent = 'Trabalhando…';
+      results.replaceChildren();
+      showedGallery = false;
+      empty.hidden = true;
+      toolbar.hidden = true;
+      showLoading('Pedindo ao script…');
+
+      try {
+        const response = await fetch('/api/prints', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: profileInput.value,
+            since: sinceInput.value,
+            until: untilInput.value,
+          }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Não consegui começar.');
+        jobId = data.id;
+        poll(data.id);
+      } catch (error) {
+        hideLoading();
+        showStatus(error.message, 'bad');
+        finishForm();
+      }
+    });
+
+    copyAll.addEventListener('click', async () => {
+      const urls = [...results.querySelectorAll('.card')].map((card) => card.dataset.url).filter(Boolean);
+      if (!urls.length) return;
+      await navigator.clipboard.writeText(urls.join('\n'));
+      copyAll.textContent = 'Links copiados';
+      setTimeout(() => { copyAll.textContent = 'Copiar links'; }, 1600);
+    });
+
+    exportPdf.addEventListener('click', () => downloadExport('pdf', exportPdf, 'Baixar PDF'));
+    exportDocx.addEventListener('click', () => downloadExport('docx', exportDocx, 'Baixar Word'));
+
+    results.addEventListener('pointerdown', (event) => {
+      const card = event.target.closest('.card');
+      if (!card || event.button !== 0 || event.target.closest('.close')) return;
+      event.preventDefault();
+      dragging = card;
+      card.classList.add('dragging');
+      try { card.setPointerCapture(event.pointerId); } catch { /* o arraste segue pelos eventos que borbulham */ }
+    });
+
+    results.addEventListener('dragstart', (event) => event.preventDefault());
+
+    results.addEventListener('pointermove', (event) => {
+      if (!dragging) return;
+      const siblings = [...results.querySelectorAll('.card:not(.dragging)')];
+      const next = siblings.find((child) => {
+        const box = child.getBoundingClientRect();
+        const sameRow = event.clientY >= box.top && event.clientY <= box.bottom;
+        if (sameRow) return event.clientX < box.left + box.width / 2;
+        return event.clientY < box.top + box.height / 2;
+      });
+      if (next && next !== dragging.nextElementSibling) results.insertBefore(dragging, next);
+      else if (!next && results.lastElementChild !== dragging) results.append(dragging);
+    });
+
+    const stopDrag = () => {
+      dragging?.classList.remove('dragging');
+      dragging = null;
+    };
+    results.addEventListener('pointerup', stopDrag);
+    results.addEventListener('pointercancel', stopDrag);
+
+    reveal.addEventListener('click', async () => {
+      if (!username) return;
+      await fetch('/api/reveal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username }),
+      });
+    });
+
+    function poll(id) {
+      window.clearTimeout(polling);
+      polling = window.setTimeout(async () => {
+        try {
+          const response = await fetch(`/api/jobs/${id}`);
+          const job = await response.json();
+          if (!response.ok) throw new Error(job.error || 'A busca sumiu.');
+          render(job);
+          if (job.phase === 'done' || job.phase === 'error') finishForm();
+          else poll(id);
+        } catch (error) {
+          hideLoading();
+          showStatus(error.message, 'bad');
+          finishForm();
+        }
+      }, 700);
+    }
+
+    async function sendInstagramLogin(payload) {
+      if (!jobId) return;
+      igSubmit.disabled = true;
+      igCodeSubmit.disabled = true;
+      try {
+        const response = await fetch(`/api/jobs/${jobId}/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || 'Não consegui enviar o login.');
+        igPass.value = '';
+        igCode.value = '';
+      } catch (error) {
+        showStatus(error.message, 'bad');
+      } finally {
+        igSubmit.disabled = false;
+        igCodeSubmit.disabled = false;
+      }
+    }
+
+    function render(job) {
+      username = job.username || '';
+      if (job.phase === 'login' || job.phase === 'challenge') {
+        hideLoading();
+        igLogin.hidden = false;
+        igLoginCopy.textContent = job.message || 'A sessão fica só neste servidor.';
+        igUserFields.hidden = job.phase !== 'login';
+        igCodeFields.hidden = job.phase !== 'challenge';
+        if (job.frameAt) igFrame.src = `/api/jobs/${job.id}/frame?t=${job.frameAt}`;
+        return;
+      }
+
+      igLogin.hidden = true;
+      const finished = job.phase === 'done' || job.phase === 'error';
+      if (!finished) {
+        showLoading(job.message || 'Isso pode levar alguns minutos.');
+        return;
+      }
+
+      hideLoading();
+      showStatus(job.message || 'Pronto.', job.phase === 'done' ? 'ok' : 'bad');
+      const ready = (job.posts || []).filter((post) => post.image);
+      results.replaceChildren();
+      if (!ready.length) {
+        toolbar.hidden = true;
+        return;
+      }
+
+      showedGallery = true;
+      toolbar.hidden = false;
+      folder.textContent = job.folder ? `Arquivos em ${job.folder}` : '';
+      for (const post of ready) results.append(createCard(post));
+      syncGallery();
+      results.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+
+    function createCard(post) {
+      const card = document.createElement('article');
+      card.className = 'card';
+      card.dataset.file = fileOf(post.image);
+      card.dataset.url = post.url || '';
+
+      const close = document.createElement('button');
+      close.className = 'close';
+      close.type = 'button';
+      close.setAttribute('aria-label', 'Apagar print');
+      close.textContent = '×';
+      close.addEventListener('click', () => removeCard(card, close));
+
+      const image = document.createElement('img');
+      image.alt = `Print do post de ${post.dateLabel || post.date || ''}`;
+      image.src = post.image;
+      image.draggable = false;
+
+      const date = document.createElement('p');
+      date.className = 'card-date';
+      date.textContent = post.dateLabel || post.date || '';
+
+      card.append(close, image, date);
+      return card;
+    }
+
+    async function removeCard(card, close) {
+      close.disabled = true;
+      try {
+        const response = await fetch('/api/prints/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, file: card.dataset.file }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || 'Não consegui apagar o print.');
+        card.remove();
+        syncGallery();
+      } catch (error) {
+        close.disabled = false;
+        showStatus(error.message, 'bad');
+      }
+    }
+
+    async function downloadExport(format, button, label) {
+      const files = [...results.querySelectorAll('.card')].map((card) => card.dataset.file).filter(Boolean);
+      if (!files.length || !username) return;
+      exportPdf.disabled = true;
+      exportDocx.disabled = true;
+      button.textContent = 'Gerando…';
+      try {
+        const response = await fetch('/api/export', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, format, files }),
+        });
+        if (!response.ok) {
+          const data = await response.json().catch(() => ({}));
+          throw new Error(data.error || 'Não consegui gerar o arquivo.');
+        }
+        const blob = await response.blob();
+        const link = document.createElement('a');
+        const url = URL.createObjectURL(blob);
+        link.href = url;
+        link.download = `prints-${username}.${format}`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+      } catch (error) {
+        showStatus(error.message, 'bad');
+      } finally {
+        button.textContent = label;
+        syncGallery();
+      }
+    }
+
+    function syncGallery() {
+      const count = results.querySelectorAll('.card').length;
+      empty.hidden = !showedGallery || count > 0;
+      const locked = count === 0;
+      exportPdf.disabled = locked;
+      exportDocx.disabled = locked;
+      copyAll.disabled = locked;
+    }
+
+    function fileOf(image) {
+      const clean = String(image || '').split('?')[0];
+      return clean.slice(clean.lastIndexOf('/') + 1);
+    }
+
+    function showLoading(detail) {
+      status.hidden = true;
+      loading.hidden = false;
+      loadingDetail.textContent = detail || '';
+    }
+
+    function hideLoading() {
+      loading.hidden = true;
+    }
+
+    function showStatus(text, tone) {
+      status.hidden = false;
+      status.className = `status ${tone}`;
+      statusText.textContent = text;
+    }
+
+    function finishForm() {
+      submit.disabled = false;
+      submit.textContent = 'Buscar posts e tirar prints';
+    }
+  </script>
+</body>
+</html>

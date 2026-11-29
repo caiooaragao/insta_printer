@@ -1,0 +1,7 @@
+node_modules
+.git
+.chrome-profile
+.ig-session
+prints
+.DS_Store
+.export-check

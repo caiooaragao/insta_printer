@@ -1,0 +1,621 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
+const IG_EPOCH = 1314220021721n;
+const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const MAX_POSTS = Number(process.env.MAX_POSTS || 60);
+const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const RESERVED = new Set([
+  'p', 'reel', 'reels', 'stories', 'explore', 'accounts', 'direct', 'about', 'legal',
+]);
+
+export function assertShortcodeDates() {
+  const key = millisToDateKey(shortcodeToMillis('DcBliNeERWj'));
+  if (key !== '2026-08-14') {
+    throw new Error('A leitura da data pelo link do post falhou na checagem interna.');
+  }
+}
+
+export function parseProfileUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error('Cole o link do perfil do Instagram.');
+  }
+  let text = raw.trim();
+  if (!/^https?:\/\//i.test(text)) text = `https://${text}`;
+
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new Error('Esse link não é válido.');
+  }
+
+  const host = url.hostname.toLowerCase().replace(/^www\./, '');
+  if (host !== 'instagram.com' && host !== 'm.instagram.com') {
+    throw new Error('O link precisa ser de um perfil do Instagram.');
+  }
+
+  const parts = url.pathname.split('/').filter(Boolean);
+  const username = parts[0] || '';
+  if (!username || RESERVED.has(username.toLowerCase())) {
+    throw new Error('Cole o link do perfil, por exemplo https://www.instagram.com/aguidavidojeje/');
+  }
+  if (!/^[A-Za-z0-9._]{1,30}$/.test(username) || username.includes('..')) {
+    throw new Error('Não reconheci o usuário nesse link.');
+  }
+
+  return {
+    username,
+    profileUrl: `https://www.instagram.com/${username}/?hl=pt-br`,
+  };
+}
+
+export function assertRange(since, until) {
+  if (typeof since !== 'string' || !isRealDate(since)) {
+    throw new Error('Escolha a data inicial.');
+  }
+  if (typeof until !== 'string' || !isRealDate(until)) {
+    throw new Error('Escolha a data final.');
+  }
+  if (since < '2010-10-06') {
+    throw new Error('Escolha uma data a partir de outubro de 2010.');
+  }
+  const today = todayInSaoPaulo();
+  if (since > today || until > today) {
+    throw new Error('As datas não podem ser no futuro.');
+  }
+  if (until < since) {
+    throw new Error('A data final precisa ser igual ou posterior à inicial.');
+  }
+}
+
+export function todayInSaoPaulo() {
+  return millisToDateKey(Date.now());
+}
+
+export function formatDateKey(key) {
+  const [year, month, day] = key.split('-').map(Number);
+  return new Intl.DateTimeFormat('pt-BR', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(new Date(Date.UTC(year, month - 1, day)));
+}
+
+export async function printProfilePosts({ profileUrl, since, until, outDir, onUpdate }) {
+  const { username, profileUrl: normalized } = parseProfileUrl(profileUrl);
+  assertRange(since, until);
+  await mkdir(outDir, { recursive: true });
+
+  const state = {
+    phase: 'opening',
+    message: 'Listando os posts públicos…',
+    username,
+    folder: path.relative(ROOT, outDir),
+    posts: [],
+  };
+  const touch = () => onUpdate({
+    phase: state.phase,
+    message: state.message,
+    username: state.username,
+    folder: state.folder,
+    posts: state.posts.map((post) => ({ ...post })),
+  });
+  touch();
+
+  let browser;
+  let context;
+  try {
+    browser = await launchBrowser();
+    context = await browser.newContext({
+      viewport: { width: 720, height: 1100 },
+      deviceScaleFactor: 2,
+      locale: 'pt-BR',
+      timezoneId: 'America/Sao_Paulo',
+      userAgent: UA,
+      colorScheme: 'dark',
+    });
+    const page = await context.newPage();
+
+    state.phase = 'scanning';
+    state.message = `Lendo o perfil @${username}…`;
+    touch();
+
+    const { posts: found, reachedStart } = await collectPosts(page, normalized, since, until, state, touch);
+    if (found.length === 0) {
+      state.phase = 'done';
+      state.message = reachedStart
+        ? `Nenhum post entre ${formatDateKey(since)} e ${formatDateKey(until)}.`
+        : `Nenhum post entre ${formatDateKey(since)} e ${formatDateKey(until)}. Sem login o Instagram só mostra o começo do feed.`;
+      touch();
+      await writeManifest(outDir, { username, since, until, posts: [] });
+      return;
+    }
+
+    state.posts = found.map((post) => ({
+      shortcode: post.shortcode,
+      url: publicPostUrl(post),
+      date: post.date,
+      dateLabel: formatDateKey(post.date),
+      image: null,
+      error: null,
+    }));
+    const gap = reachedStart
+      ? ''
+      : ` O Instagram só liberou o feed a partir de ${formatDateKey(found[0].date)}.`;
+    state.phase = 'shooting';
+    state.message = `Achei ${found.length} ${found.length === 1 ? 'post' : 'posts'}. Tirando os prints…${gap}`;
+    touch();
+    console.log(state.posts.map((post) => `${post.date}  ${post.url}`).join('\n'));
+
+    const shotPage = await context.newPage();
+    let consecutiveFails = 0;
+    for (let index = 0; index < found.length; index += 1) {
+      const post = found[index];
+      const card = state.posts[index];
+      state.message = `Print ${index + 1} de ${found.length} — ${card.dateLabel}`;
+      touch();
+      try {
+        const fileName = `${post.date}_${post.shortcode}.png`;
+        const saved = await shootPost(shotPage, post, username, path.join(outDir, fileName));
+        if (saved) card.image = `/prints/${username}/${fileName}?v=${Date.now()}`;
+        else card.error = 'Não deu para montar o print desse post.';
+      } catch (error) {
+        console.error(post.shortcode, error);
+        card.error = 'Não deu para abrir esse post.';
+      }
+
+      if (card.error) {
+        consecutiveFails += 1;
+        if (consecutiveFails >= 5) {
+          throw new Error('O Instagram parou de entregar os posts. Os prints já feitos foram salvos.');
+        }
+      } else {
+        consecutiveFails = 0;
+      }
+      touch();
+      await shotPage.waitForTimeout(400);
+    }
+
+    const saved = state.posts.filter((post) => post.image).length;
+    const failed = state.posts.length - saved;
+    state.phase = 'done';
+    const savedLabel = `${saved} ${saved === 1 ? 'print salvo' : 'prints salvos'} em ${state.folder}.`;
+    state.message = failed
+      ? `Pronto. ${savedLabel} ${failed} ${failed === 1 ? 'post não abriu' : 'posts não abriram'}.${gap}`
+      : `Pronto. ${savedLabel}${gap}`;
+    touch();
+    await writeManifest(outDir, { username, since, until, posts: state.posts });
+  } catch (error) {
+    await writeManifest(outDir, { username, since, until, posts: state.posts }).catch(() => {});
+    throw friendlyBrowserError(error);
+  } finally {
+    await context?.close().catch(() => {});
+    await browser?.close().catch(() => {});
+  }
+}
+
+function shortcodeToMillis(shortcode) {
+  let id = 0n;
+  for (const char of shortcode) {
+    const index = ALPHABET.indexOf(char);
+    if (index < 0) return null;
+    id = id * 64n + BigInt(index);
+  }
+  const ms = Number((id >> 23n) + IG_EPOCH);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function millisToDateKey(ms) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(ms));
+}
+
+function isRealDate(key) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+function publicPostUrl(post) {
+  if (post.kind === 'reel') {
+    return `https://www.instagram.com/reel/${post.shortcode}/?hl=pt-br`;
+  }
+  return `https://www.instagram.com/p/${post.shortcode}/?hl=pt-br&img_index=1`;
+}
+
+function embedUrl(post) {
+  const kind = post.kind === 'reel' ? 'reel' : 'p';
+  return `https://www.instagram.com/${kind}/${post.shortcode}/embed/captioned/`;
+}
+
+async function launchBrowser() {
+  try {
+    return await chromium.launch({
+      headless: process.env.HEADLESS !== '0',
+      args: [
+        '--disable-blink-features=AutomationControlled',
+        '--no-first-run',
+        '--disable-dev-shm-usage',
+      ],
+    });
+  } catch (error) {
+    throw friendlyBrowserError(error);
+  }
+}
+
+function friendlyBrowserError(error) {
+  const message = String(error?.message || error || '');
+  if (/esperar alguns minutos|parada de mostrar|conta é privada|não está disponível|Não consegui ver os posts/i.test(message)) {
+    return error;
+  }
+  if (/Executable doesn't exist|browserType.launch|playwright install/i.test(message)) {
+    return new Error('O Chromium do Playwright não está instalado. No servidor: npx playwright install chromium');
+  }
+  return error;
+}
+
+async function collectPosts(page, profileUrl, since, until, state, touch) {
+  const known = new Map();
+  page.on('response', async (response) => {
+    const url = response.url();
+    if (!/instagram\.com/.test(url)) return;
+    const type = response.headers()['content-type'] || '';
+    if (!/json|javascript/i.test(type) && !/web_profile_info|graphql|query/i.test(url)) return;
+    try {
+      const data = await response.json();
+      absorbJson(data, known);
+    } catch {
+      /* resposta não é JSON */
+    }
+  });
+
+  await page.goto(profileUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await page.waitForTimeout(1500);
+  await dismissPopups(page);
+
+  const snapshot = await readProfile(page);
+  if (snapshot.unavailable) throw new Error('Esse perfil não está disponível.');
+  if (snapshot.privateAccount) {
+    throw new Error('Essa conta é privada. Sem login o script só lê perfil aberto.');
+  }
+
+  absorbList(snapshot.posts, known);
+  let idle = 0;
+  for (let scrolls = 0; scrolls < 40 && idle < 3; scrolls += 1) {
+    absorbList(await linksOnPage(page), known);
+    const matched = matchedPosts(known, since, until);
+    state.message = `Lendo o perfil… ${matched.length} ${matched.length === 1 ? 'post' : 'posts'} entre ${formatDateKey(since)} e ${formatDateKey(until)}.`;
+    touch();
+    const oldest = oldestDate(known);
+    if (oldest && oldest <= since) break;
+    const grew = await scrollForMore(page);
+    if (grew) idle = 0;
+    else idle += 1;
+  }
+
+  const matched = matchedPosts(known, since, until);
+  if (matched.length > MAX_POSTS) {
+    state.message = `Achei ${matched.length} posts. Vou tirar print dos ${MAX_POSTS} mais antigos entre ${formatDateKey(since)} e ${formatDateKey(until)}.`;
+    touch();
+  }
+  const oldest = oldestDate(known);
+  return {
+    posts: matched.slice(0, MAX_POSTS),
+    reachedStart: Boolean(oldest && oldest <= since),
+  };
+}
+
+function absorbJson(data, known) {
+  const found = [];
+  walkJson(data, (node) => {
+    const shortcode = node.shortcode || node.code;
+    if (typeof shortcode !== 'string' || !/^[A-Za-z0-9_-]{5,}$/.test(shortcode)) return;
+    const video = node.is_video || node.media_type === 2 || node.product_type === 'clips' || node.__typename === 'GraphVideo';
+    found.push({ shortcode, kind: video ? 'reel' : 'p' });
+  });
+  absorbList(found, known);
+}
+
+function walkJson(node, visit) {
+  if (!node || typeof node !== 'object') return;
+  if (!Array.isArray(node)) visit(node);
+  for (const value of Object.values(node)) {
+    if (value && typeof value === 'object') walkJson(value, visit);
+  }
+}
+
+function absorbList(batch, known) {
+  for (const post of batch) {
+    if (!post?.shortcode || known.has(post.shortcode)) continue;
+    const ms = shortcodeToMillis(post.shortcode);
+    if (ms == null) continue;
+    known.set(post.shortcode, { ...post, ms, date: millisToDateKey(ms) });
+  }
+}
+
+function oldestDate(known) {
+  let oldest = null;
+  for (const post of known.values()) {
+    if (!oldest || post.date < oldest) oldest = post.date;
+  }
+  return oldest;
+}
+
+function matchedPosts(known, since, until) {
+  return [...known.values()]
+    .filter((post) => post.date >= since && post.date <= until)
+    .sort((a, b) => a.ms - b.ms || a.shortcode.localeCompare(b.shortcode));
+}
+
+async function linksOnPage(page) {
+  return page.evaluate(() => {
+    const root = document.querySelector('main') || document.body;
+    const found = new Map();
+    for (const link of root.querySelectorAll('a[href]')) {
+      const match = (link.getAttribute('href') || '').match(/\/(p|reel)\/([A-Za-z0-9_-]+)/);
+      if (!match || found.has(match[2])) continue;
+      found.set(match[2], match[1]);
+    }
+    return [...found].map(([shortcode, kind]) => ({ shortcode, kind }));
+  });
+}
+
+async function scrollForMore(page) {
+  const before = (await linksOnPage(page)).length;
+  await page.mouse.wheel(0, 2400).catch(() => {});
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  const deadline = Date.now() + 3500;
+  while (Date.now() < deadline) {
+    await page.waitForTimeout(350);
+    if ((await linksOnPage(page)).length > before) return true;
+  }
+  return false;
+}
+
+async function readProfile(page) {
+  return page.evaluate(() => {
+    const text = (document.body?.innerText || '').slice(0, 5000);
+    const posts = [];
+    const seen = new Set();
+    const root = document.querySelector('main') || document.body;
+    for (const link of root.querySelectorAll('a[href]')) {
+      const match = (link.getAttribute('href') || '').match(/\/(p|reel)\/([A-Za-z0-9_-]+)/);
+      if (!match || seen.has(match[2])) continue;
+      seen.add(match[2]);
+      posts.push({ kind: match[1], shortcode: match[2] });
+    }
+    return {
+      posts,
+      privateAccount: /essa conta é privada|this account is private/i.test(text),
+      unavailable: /página não está disponível|page isn't available|sorry, this page/i.test(text),
+    };
+  });
+}
+
+async function dismissPopups(page) {
+  const labels = [
+    /agora não/i,
+    /not now/i,
+    /permitir todos os cookies/i,
+    /aceitar todos/i,
+    /allow all cookies/i,
+    /somente permitir o essencial/i,
+    /decline optional cookies/i,
+  ];
+  for (const name of labels) {
+    const button = page.getByRole('button', { name }).first();
+    if (await button.isVisible().catch(() => false)) {
+      await button.click({ timeout: 1000 }).catch(() => {});
+    }
+  }
+}
+
+async function shootPost(page, post, username, file) {
+  const html = await fetchEmbedHtml(post);
+  if (html && /EmbeddedMedia|EmbedFrame|Embed /.test(html)) {
+    const extra = extraShortcodes(html, post.shortcode);
+    if (extra.length) console.log('mais urls no embed', post.shortcode, extra.join(','));
+    const isolated = isolateEmbedHtml(html);
+    await page.setContent(isolated, { waitUntil: 'load', timeout: 30000 });
+    await page.waitForTimeout(700);
+    if (await screenshotEmbed(page, file)) return true;
+  }
+
+  try {
+    await page.goto(embedUrl(post), { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.waitForTimeout(900);
+    if (await screenshotEmbed(page, file)) return true;
+  } catch (error) {
+    console.error('embed goto', post.shortcode, error.message);
+  }
+
+  const parsed = html ? parseEmbed(html, username) : null;
+  if (parsed?.image) {
+    const image = await fetchBinary(parsed.image);
+    if (image) {
+      await page.setContent(cardHtml({
+        username: parsed.username || username,
+        caption: parsed.caption,
+        dateLabel: formatDateKey(post.date),
+        imageUri: dataUri(image),
+      }), { waitUntil: 'load' });
+      await page.waitForTimeout(200);
+      const card = page.locator('article').first();
+      if (await card.count()) {
+        await card.screenshot({ path: file, animations: 'disabled' });
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function screenshotEmbed(page, file) {
+  const target = page.locator('.Embed, .Content.EmbedFrame, .EmbeddedMedia').first();
+  if (await target.count()) {
+    const box = await target.boundingBox().catch(() => null);
+    if (box && box.width > 200 && box.height > 200) {
+      await target.screenshot({ path: file, animations: 'disabled' });
+      return true;
+    }
+  }
+  const ready = await page.evaluate(() => (
+    [...document.querySelectorAll('img')].some((img) => img.naturalWidth > 200)
+  )).catch(() => false);
+  if (!ready) return false;
+  await page.screenshot({ path: file, animations: 'disabled', fullPage: true });
+  return true;
+}
+
+async function fetchEmbedHtml(post) {
+  const urls = [embedUrl(post)];
+  if (post.kind === 'reel') urls.push(`https://www.instagram.com/p/${post.shortcode}/embed/captioned/`);
+  else urls.push(`https://www.instagram.com/reel/${post.shortcode}/embed/captioned/`);
+
+  for (const url of urls) {
+    try {
+      const response = await fetch(url, {
+        headers: {
+          'User-Agent': UA,
+          Accept: 'text/html,application/xhtml+xml',
+          'Accept-Language': 'pt-BR,pt;q=0.9',
+          'Sec-Fetch-Dest': 'iframe',
+          'Sec-Fetch-Mode': 'navigate',
+          'Sec-Fetch-Site': 'cross-site',
+          Referer: 'https://about.instagram.com/',
+        },
+        redirect: 'follow',
+      });
+      if (!response.ok) continue;
+      const html = await response.text();
+      if (/EmbeddedMedia|EmbedFrame/.test(html)) return html;
+    } catch (error) {
+      console.error('fetch embed', url, error.message);
+    }
+  }
+  return '';
+}
+
+function extraShortcodes(html, current) {
+  return [...new Set((html.match(/\/(?:p|reel)\/([A-Za-z0-9_-]+)/g) || [])
+    .map((part) => part.split('/')[2])
+    .filter((code) => code && code !== current))];
+}
+
+function isolateEmbedHtml(html) {
+  const stripped = html
+    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+    .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, '');
+  if (/<base /i.test(stripped)) return stripped;
+  return stripped.replace('<head>', '<head><base href="https://www.instagram.com/">');
+}
+
+function parseEmbed(html, username) {
+  const image = html.match(/class="EmbeddedMediaImage"[^>]*src="([^"]+)"/)
+    || html.match(/<img[^>]*class="EmbeddedMediaImage"[^>]*src="([^"]+)"/);
+  const captionMatch = html.match(/class="Caption"[^>]*>([\s\S]*?)<\/div>/);
+  const caption = captionMatch
+    ? captionMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 400)
+    : '';
+  const user = html.match(/instagram\.com\/([A-Za-z0-9._]+)\//);
+  return {
+    image: image ? decodeHtml(image[1]) : '',
+    caption,
+    username: user && !RESERVED.has(user[1]) ? user[1] : username,
+  };
+}
+
+function decodeHtml(value) {
+  return value.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#064;/g, '@');
+}
+
+async function fetchBinary(url) {
+  try {
+    const response = await fetch(url, {
+      headers: {
+        'User-Agent': UA,
+        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        Referer: 'https://www.instagram.com/',
+      },
+    });
+    if (!response.ok) return null;
+    const bytes = Buffer.from(await response.arrayBuffer());
+    const type = response.headers.get('content-type') || 'image/jpeg';
+    return { bytes, type };
+  } catch {
+    return null;
+  }
+}
+
+function dataUri({ bytes, type }) {
+  return `data:${type};base64,${bytes.toString('base64')}`;
+}
+
+function cardHtml({ username, caption, dateLabel, imageUri }) {
+  const safeCaption = escapeHtml(caption || '');
+  const safeUser = escapeHtml(username || '');
+  const safeDate = escapeHtml(dateLabel || '');
+  return `<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+  html, body { margin: 0; background: #111; }
+  article {
+    width: 540px;
+    margin: 0 auto;
+    background: #000;
+    color: #f5f5f5;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  header, footer { padding: 14px 16px; font-size: 14px; font-weight: 600; }
+  img { display: block; width: 100%; }
+  p { margin: 0; padding: 0 16px 16px; font-size: 14px; line-height: 1.4; font-weight: 400; }
+  footer { color: #bdbdbd; font-weight: 500; font-size: 12px; }
+</style></head>
+<body>
+<article>
+  <header>@${safeUser}</header>
+  <img src="${imageUri}" alt="">
+  ${safeCaption ? `<p>${safeCaption}</p>` : ''}
+  <footer>${safeDate}</footer>
+</article>
+</body></html>`;
+}
+
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+async function writeManifest(outDir, { username, since, until, posts }) {
+  const payload = {
+    profile: `https://www.instagram.com/${username}/`,
+    since,
+    until,
+    posts: posts.map((post) => ({
+      date: post.date,
+      url: post.url,
+      file: post.image ? path.basename(post.image.split('?')[0]) : null,
+      error: post.error,
+    })),
+  };
+  await writeFile(path.join(outDir, 'manifest.json'), `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  const links = posts.filter((post) => post.url).map((post) => post.url);
+  await writeFile(path.join(outDir, 'links.txt'), links.length ? `${links.join('\n')}\n` : '', 'utf8');
+}

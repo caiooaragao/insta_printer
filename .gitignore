@@ -1,0 +1,7 @@
+node_modules/
+.chrome-profile/
+.ig-session/
+prints/
+.DS_Store
+.env
+.env.*

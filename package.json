@@ -1,0 +1,14 @@
+{
+  "name": "alice-helper",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "postinstall": "playwright install chromium"
+  },
+  "dependencies": {
+    "docx": "^9.16.2",
+    "pdf-lib": "^1.17.1",
+    "playwright": "1.65.1"
+  }
+}
