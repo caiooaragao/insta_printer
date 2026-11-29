@@ -412,7 +412,7 @@
     <div id="toolbar" class="toolbar" hidden>
       <div class="toolbar-copy">
         <p id="folder"></p>
-        <p class="toolbar-hint">Arraste os cards para mudar a ordem. O PDF e o Word saem nessa sequência, um print embaixo do outro.</p>
+        <p class="toolbar-hint">Arraste os cards para mudar a ordem. O PDF e o Word saem nessa sequência, um print embaixo do outro. Os arquivos da pasta saem depois do download ou em 10 minutos sem uso.</p>
       </div>
       <div class="actions">
         <button class="ghost" id="copy-all" type="button">Copiar links</button>
@@ -781,6 +781,7 @@
         link.download = `prints-${username}.${format}`;
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1500);
+        showStatus('Arquivo baixado. Os prints da pasta saem em instantes.', 'ok');
       } catch (error) {
         showStatus(error.message, 'bad');
       } finally {

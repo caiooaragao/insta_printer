@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,11 +21,21 @@ const ACCESS_TOKEN = APP_PASSWORD
   : '';
 const COOKIE_SECURE = process.env.COOKIE_SECURE === '1';
 const CAN_REVEAL = process.platform === 'darwin';
+const PRINT_TTL_MS = envMs('PRINT_TTL_MS', 10 * 60 * 1000);
+const PRINT_EXPORT_GRACE_MS = envMs('PRINT_EXPORT_GRACE_MS', 60 * 1000);
+
+function envMs(name, fallback) {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
 
 assertShortcodeDates();
 
 const jobs = new Map();
+const lastUsed = new Map();
+const exportCleanups = new Map();
 let running = false;
+let runningUsername = '';
 
 const server = createServer(async (req, res) => {
   try {
@@ -95,7 +105,12 @@ server.listen(PORT, HOST, () => {
   }
   const openLocal = process.platform === 'darwin' && process.env.NO_OPEN !== '1' && process.env.OPEN !== '0';
   if (openLocal) execFile('open', [`http://127.0.0.1:${PORT}`]);
+  sweepExpiredPrints().catch((error) => console.error(error));
 });
+
+setInterval(() => {
+  sweepExpiredPrints().catch((error) => console.error(error));
+}, 30_000).unref();
 
 async function startJob(req, res) {
   const body = await readJson(req);
@@ -113,6 +128,9 @@ async function startJob(req, res) {
   }
 
   running = true;
+  runningUsername = profile.username;
+  cancelExportCleanup(profile.username);
+  touchPrints(profile.username);
   const job = {
     id: randomUUID(),
     phase: 'opening',
@@ -136,6 +154,7 @@ async function startJob(req, res) {
       job.username = snapshot.username;
       job.folder = snapshot.folder;
       job.posts = snapshot.posts;
+      if (snapshot.username) touchPrints(snapshot.username);
     },
   }).catch((error) => {
     console.error(error);
@@ -143,6 +162,7 @@ async function startJob(req, res) {
     job.message = publicError(error);
   }).finally(() => {
     running = false;
+    runningUsername = '';
   });
 
   sendJson(res, 200, { id: job.id });
@@ -230,6 +250,7 @@ async function revealFolder(req, res) {
     return;
   }
   execFile('open', [dir]);
+  touchPrints(username);
   sendJson(res, 200, { ok: true });
 }
 
@@ -249,6 +270,8 @@ async function deletePrint(req, res) {
     }
   }
   await dropFromManifest(located.dir, located.name).catch(() => {});
+  await removeDirIfEmpty(located.dir);
+  touchPrints(body.username);
   sendJson(res, 200, { ok: true });
 }
 
@@ -289,6 +312,85 @@ async function exportPrints(req, res) {
     'Cache-Control': 'no-store',
   });
   res.end(buffer);
+  touchPrints(body.username);
+  scheduleExportCleanup(body.username, files);
+}
+
+function touchPrints(username) {
+  if (typeof username !== 'string' || !username) return;
+  lastUsed.set(username, Date.now());
+}
+
+function cancelExportCleanup(username) {
+  const pending = exportCleanups.get(username);
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  exportCleanups.delete(username);
+}
+
+function scheduleExportCleanup(username, files) {
+  const previous = exportCleanups.get(username);
+  const names = new Set(previous?.files || []);
+  for (const file of files) names.add(file);
+  if (previous) clearTimeout(previous.timer);
+  const timer = setTimeout(() => {
+    exportCleanups.delete(username);
+    removeExportedPrints(username, [...names]).catch((error) => console.error(error));
+  }, PRINT_EXPORT_GRACE_MS);
+  exportCleanups.set(username, { files: names, timer });
+}
+
+async function removeExportedPrints(username, files) {
+  if (username === runningUsername) return;
+  for (const file of files) {
+    const located = locatePrint(username, file);
+    if (!located) continue;
+    await unlink(located.file).catch(() => {});
+    await dropFromManifest(located.dir, located.name).catch(() => {});
+  }
+  await removeDirIfEmpty(path.resolve(PRINTS_DIR, username));
+}
+
+async function removeDirIfEmpty(dir) {
+  let names;
+  try {
+    names = await readdir(dir);
+  } catch {
+    return;
+  }
+  if (names.some((name) => name.endsWith('.png'))) return;
+  await rm(dir, { recursive: true, force: true });
+  lastUsed.delete(path.basename(dir));
+}
+
+async function sweepExpiredPrints() {
+  let entries;
+  try {
+    entries = await readdir(PRINTS_DIR, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const username = entry.name;
+    if (username === runningUsername) continue;
+    const dir = path.resolve(PRINTS_DIR, username);
+    if (!dir.startsWith(`${PRINTS_DIR}${path.sep}`)) continue;
+    let used = lastUsed.get(username);
+    if (used == null) {
+      try {
+        used = (await stat(dir)).mtimeMs;
+        lastUsed.set(username, used);
+      } catch {
+        continue;
+      }
+    }
+    if (now - used < PRINT_TTL_MS) continue;
+    cancelExportCleanup(username);
+    await rm(dir, { recursive: true, force: true });
+    lastUsed.delete(username);
+  }
 }
 
 function locatePrint(username, file) {
@@ -422,6 +524,7 @@ async function servePrint(res, pathname) {
     'Cache-Control': 'no-store',
   });
   createReadStream(file).pipe(res);
+  touchPrints(match[1]);
 }
 
 async function serveFile(res, file, type) {
