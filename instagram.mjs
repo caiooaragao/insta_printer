@@ -514,15 +514,18 @@ async function shootPost(page, post, username, file, api) {
   if (html && /EmbeddedMedia|EmbedFrame|Embed /.test(html)) {
     const extra = extraShortcodes(html, post.shortcode);
     if (extra.length) console.log('mais urls no embed', post.shortcode, extra.join(','));
-    const isolated = isolateEmbedHtml(html);
-    await page.setContent(isolated, { waitUntil: 'load', timeout: 30000 });
-    await page.waitForTimeout(700);
-    if (await screenshotEmbed(page, file)) return true;
+    try {
+      await setPageHtml(page, isolateEmbedHtml(html));
+      await waitForEmbedMedia(page);
+      if (await screenshotEmbed(page, file)) return true;
+    } catch (error) {
+      console.error('embed html', post.shortcode, error.message);
+    }
   }
 
   try {
     await page.goto(embedUrl(post), { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await page.waitForTimeout(900);
+    await waitForEmbedMedia(page);
     if (await screenshotEmbed(page, file)) return true;
   } catch (error) {
     console.error('embed goto', post.shortcode, error.message);
@@ -532,12 +535,12 @@ async function shootPost(page, post, username, file, api) {
   if (parsed?.image) {
     const image = await fetchBinary(parsed.image, api);
     if (image) {
-      await page.setContent(cardHtml({
+      await setPageHtml(page, cardHtml({
         username: parsed.username || username,
         caption: parsed.caption,
         dateLabel: formatDateKey(post.date),
         imageUri: dataUri(image),
-      }), { waitUntil: 'load' });
+      }));
       await page.waitForTimeout(200);
       const card = page.locator('article').first();
       if (await card.count()) {
@@ -547,6 +550,18 @@ async function shootPost(page, post, username, file, api) {
     }
   }
   return false;
+}
+
+async function setPageHtml(page, html) {
+  await page.setContent(html, { waitUntil: 'domcontentloaded', timeout: 15000 });
+}
+
+async function waitForEmbedMedia(page) {
+  await page.waitForFunction(() => (
+    [...document.querySelectorAll('img')].some((img) => img.naturalWidth > 200)
+    || document.querySelector('.Embed, .Content.EmbedFrame, .EmbeddedMedia')
+  ), { timeout: 12000 }).catch(() => {});
+  await page.waitForTimeout(400);
 }
 
 async function screenshotEmbed(page, file) {
