@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,8 +9,10 @@ loadDotEnv(ROOT);
 
 const IG_EPOCH = 1314220021721n;
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-const MAX_POSTS = Number(process.env.MAX_POSTS || 60);
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const SESSION_DIR = path.join(ROOT, '.ig-session');
+const SESSION_FILE = path.join(SESSION_DIR, 'state.json');
+const PROXY_SESSID_FILE = path.join(SESSION_DIR, 'proxy-sessid');
 
 const RESERVED = new Set([
   'p', 'reel', 'reels', 'stories', 'explore', 'accounts', 'direct', 'about', 'legal',
@@ -113,31 +115,28 @@ export async function printProfilePosts({ profileUrl, since, until, outDir, onUp
 
   let browser;
   let context;
+  let loggedIn = false;
   try {
     const proxy = buildProxy();
     browser = await launchBrowser(proxy);
-    context = await browser.newContext({
-      viewport: { width: 720, height: 1100 },
-      deviceScaleFactor: 2,
-      locale: 'pt-BR',
-      timezoneId: 'America/Sao_Paulo',
-      userAgent: UA,
-      colorScheme: 'dark',
-      ...(proxy ? { proxy: playwrightProxy(proxy) } : {}),
+    context = await openContext(browser, proxy);
+    await context.addInitScript(() => {
+      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
     });
     const page = await context.newPage();
     const api = context.request;
+    loggedIn = await ensureLoggedIn(page, context, state, touch);
 
     state.phase = 'scanning';
     state.message = `Lendo o perfil @${username}…`;
     touch();
 
-    const { posts: found, reachedStart } = await collectPosts(page, normalized, since, until, state, touch);
+    const { posts: found, reachedStart } = await collectPosts(page, normalized, since, until, state, touch, loggedIn);
     if (found.length === 0) {
       state.phase = 'done';
-      state.message = reachedStart
-        ? `Nenhum post entre ${formatDateKey(since)} e ${formatDateKey(until)}.`
-        : `Nenhum post entre ${formatDateKey(since)} e ${formatDateKey(until)}. Sem login o Instagram só mostra o começo do feed.`;
+      state.message = !loggedIn && !reachedStart
+        ? `Nenhum post entre ${formatDateKey(since)} e ${formatDateKey(until)}. Sem login o Instagram só mostra o começo do feed.`
+        : `Nenhum post entre ${formatDateKey(since)} e ${formatDateKey(until)}.`;
       touch();
       await writeManifest(outDir, { username, since, until, posts: [] });
       return;
@@ -151,9 +150,7 @@ export async function printProfilePosts({ profileUrl, since, until, outDir, onUp
       image: null,
       error: null,
     }));
-    const gap = reachedStart
-      ? ''
-      : ` O Instagram só liberou o feed a partir de ${formatDateKey(found[0].date)}.`;
+    const gap = feedGap(reachedStart, loggedIn, found[0].date);
     state.phase = 'shooting';
     state.message = `Achei ${found.length} ${found.length === 1 ? 'post' : 'posts'}. Tirando os prints…${gap}`;
     touch();
@@ -201,9 +198,25 @@ export async function printProfilePosts({ profileUrl, since, until, outDir, onUp
     await writeManifest(outDir, { username, since, until, posts: state.posts }).catch(() => {});
     throw friendlyBrowserError(error);
   } finally {
+    if (context) await saveSession(context).catch(() => {});
     await context?.close().catch(() => {});
     await browser?.close().catch(() => {});
   }
+}
+
+function feedGap(reachedStart, loggedIn, oldest) {
+  if (reachedStart) return '';
+  const when = formatDateKey(oldest);
+  if (loggedIn) {
+    return ` O feed carregado começa em ${when}. O Instagram não trouxe posts mais antigos nessa busca.`;
+  }
+  return ` O Instagram só liberou o feed a partir de ${when}.`;
+}
+
+function postCap(loggedIn) {
+  const raw = Number(process.env.MAX_POSTS);
+  if (Number.isFinite(raw) && raw > 0) return raw;
+  return loggedIn ? 400 : 60;
 }
 
 function shortcodeToMillis(shortcode) {
@@ -274,17 +287,181 @@ export function proxyStatus() {
   return { enabled: true, server: proxy.server, country: proxy.country };
 }
 
+export function igAuthStatus() {
+  const credentials = igCredentials();
+  if (!credentials) return { enabled: false };
+  return { enabled: true, username: credentials.username };
+}
+
+function igCredentials() {
+  const username = String(process.env.IG_USERNAME || process.env.IG_USER || '').trim().replace(/^@/, '');
+  const password = String(process.env.IG_PASSWORD || process.env.IG_PASS || '');
+  if (!username || !password) return null;
+  return { username, password };
+}
+
+function sessionStatePath() {
+  if (!existsSync(SESSION_FILE)) return undefined;
+  return SESSION_FILE;
+}
+
+function stableProxySessionId() {
+  try {
+    const saved = readFileSync(PROXY_SESSID_FILE, 'utf8').trim();
+    if (/^[a-z0-9]{8,40}$/i.test(saved)) return saved;
+  } catch {
+    /* ainda não existe um IP residencial fixo para esta conta */
+  }
+  const id = randomSessionId();
+  mkdirSync(SESSION_DIR, { recursive: true });
+  writeFileSync(PROXY_SESSID_FILE, `${id}\n`);
+  return id;
+}
+
+function browserTimezone(proxy) {
+  if (proxy?.country === 'us') return 'America/New_York';
+  if (proxy?.country === 'gb' || proxy?.country === 'uk') return 'Europe/London';
+  return 'America/Sao_Paulo';
+}
+
+async function openContext(browser, proxy) {
+  const options = {
+    viewport: { width: 720, height: 1100 },
+    deviceScaleFactor: 2,
+    locale: 'pt-BR',
+    timezoneId: browserTimezone(proxy),
+    userAgent: UA,
+    colorScheme: 'dark',
+    ...(proxy ? { proxy: playwrightProxy(proxy) } : {}),
+  };
+  const saved = sessionStatePath();
+  if (saved) options.storageState = saved;
+  try {
+    return await browser.newContext(options);
+  } catch (error) {
+    console.error('Sessão salva ignorada:', error.message);
+    delete options.storageState;
+    return browser.newContext(options);
+  }
+}
+
+async function hasInstagramSession(context) {
+  const cookies = await context.cookies('https://www.instagram.com');
+  return cookies.some((cookie) => cookie.name === 'sessionid' && cookie.value);
+}
+
+async function saveSession(context) {
+  if (!(await hasInstagramSession(context))) return;
+  await mkdir(SESSION_DIR, { recursive: true });
+  await context.storageState({ path: SESSION_FILE });
+}
+
+function isLoginPath(href) {
+  try {
+    return /\/accounts\/login\/?$/.test(new URL(href).pathname);
+  } catch {
+    return false;
+  }
+}
+
+function isCheckpointUrl(href) {
+  return /challenge|two_factor|auth_platform|checkpoint|suspended|accounts\/disabled/i.test(String(href));
+}
+
+async function pageText(page) {
+  return page.locator('body').innerText().then((text) => text.slice(0, 4000)).catch(() => '');
+}
+
+async function ensureLoggedIn(page, context, state, touch) {
+  const credentials = igCredentials();
+  if (!credentials) return false;
+
+  state.phase = 'opening';
+  state.message = 'Entrando no Instagram…';
+  touch();
+
+  if (await hasInstagramSession(context)) {
+    await page.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForTimeout(800);
+    await dismissPopups(page);
+    if (await hasInstagramSession(context) && !isLoginPath(page.url()) && !isCheckpointUrl(page.url())) {
+      console.log(`Sessão do Instagram reutilizada (@${credentials.username}).`);
+      await saveSession(context);
+      return true;
+    }
+  }
+
+  console.log(`Entrando no Instagram como @${credentials.username}…`);
+  await page.goto('https://www.instagram.com/accounts/login/', { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await page.waitForTimeout(800);
+  await dismissPopups(page);
+
+  const userField = page.locator('input[name="username"], input[name="email"]').first();
+  try {
+    await userField.waitFor({ state: 'visible', timeout: 25000 });
+  } catch {
+    throw new Error('A tela de login do Instagram não abriu. Confira o proxy e tente de novo.');
+  }
+  await userField.fill(credentials.username);
+  const passField = page.locator('input[name="password"]').first();
+  await passField.waitFor({ state: 'visible', timeout: 10000 });
+  await passField.fill(credentials.password);
+  const submit = page.locator('button[type="submit"]').first();
+  if (await submit.isVisible().catch(() => false)) await submit.click();
+  else await page.getByRole('button', { name: /entrar|log in/i }).first().click();
+
+  const leftLogin = await page.waitForURL((url) => !isLoginPath(url.href), { timeout: 35000 })
+    .then(() => true)
+    .catch(() => false);
+  const text = await pageText(page);
+  if (/senha incorreta|password was incorrect|senha está incorreta|não pertence a uma conta/i.test(text)) {
+    throw new Error('O Instagram recusou o login. Confira IG_USERNAME e IG_PASSWORD no .env.');
+  }
+  if (/comportamento automatizado|automated behavior|tente novamente mais tarde|try again later/i.test(text)) {
+    throw new Error('O Instagram bloqueou o login por suspeita de automação. Espere alguns minutos e tente de novo.');
+  }
+  if (!leftLogin || isCheckpointUrl(page.url())) {
+    state.message = 'O Instagram pediu uma confirmação. Aprove no celular…';
+    touch();
+    const approved = await waitForUsableSession(page, context, 50000);
+    if (!approved) {
+      throw new Error('O Instagram pediu confirmação extra (código ou “foi você?”). Aprove no celular, ou apague a pasta .ig-session e tente de novo.');
+    }
+  }
+
+  await dismissPopups(page);
+  if (!(await hasInstagramSession(context)) || isLoginPath(page.url())) {
+    throw new Error('Não consegui entrar no Instagram com a conta do .env.');
+  }
+  await saveSession(context);
+  console.log(`Login no Instagram ok (@${credentials.username}).`);
+  return true;
+}
+
+async function waitForUsableSession(page, context, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await dismissPopups(page);
+    if (await hasInstagramSession(context) && !isCheckpointUrl(page.url()) && !isLoginPath(page.url())) {
+      return true;
+    }
+    await page.waitForTimeout(1000);
+  }
+  return false;
+}
+
 function buildProxy(withSession = true) {
   const login = String(process.env.PROXY_USERNAME || process.env.PROXY_USER || '').trim();
   const password = String(process.env.PROXY_PASSWORD || process.env.PROXY_PASS || '');
   if (!login || !password) return null;
 
   const country = String(process.env.PROXY_COUNTRY || 'us').trim().toLowerCase();
+  const sessionPart = withSession
+    ? `;sessid.${igCredentials() ? stableProxySessionId() : randomSessionId()}`
+    : '';
   const username = login.includes('__')
     ? login
-    : withSession
-      ? `${login}__cr.${country};sessid.${randomSessionId()}`
-      : `${login}__cr.${country}`;
+    : `${login}__cr.${country}${sessionPart}`;
 
   return {
     server: normalizeProxyServer(process.env.PROXY_SERVER),
@@ -341,7 +518,7 @@ function loadDotEnv(root) {
 
 function friendlyBrowserError(error) {
   const message = String(error?.message || error || '');
-  if (/esperar alguns minutos|parada de mostrar|conta é privada|não está disponível|Não consegui ver os posts/i.test(message)) {
+  if (/esperar alguns minutos|parada de mostrar|conta é privada|não está disponível|Não consegui ver os posts|Instagram recusou|confirmação extra|tela de login|suspeita de automação|conta do \.env/i.test(message)) {
     return error;
   }
   if (/Executable doesn't exist|browserType.launch|playwright install/i.test(message)) {
@@ -353,7 +530,7 @@ function friendlyBrowserError(error) {
   return error;
 }
 
-async function collectPosts(page, profileUrl, since, until, state, touch) {
+async function collectPosts(page, profileUrl, since, until, state, touch, loggedIn) {
   const known = new Map();
   page.on('response', async (response) => {
     const url = response.url();
@@ -375,32 +552,42 @@ async function collectPosts(page, profileUrl, since, until, state, touch) {
   const snapshot = await readProfile(page);
   if (snapshot.unavailable) throw new Error('Esse perfil não está disponível.');
   if (snapshot.privateAccount) {
-    throw new Error('Essa conta é privada. Sem login o script só lê perfil aberto.');
+    throw new Error(loggedIn
+      ? 'Essa conta é privada e a conta do servidor não segue esse perfil.'
+      : 'Essa conta é privada. Sem login o script só lê perfil aberto.');
   }
 
   absorbList(snapshot.posts, known);
+  absorbList(await linksOnPage(page), known);
+  let reachedStart = frontierReached(known, since);
+  const maxScrolls = loggedIn ? 180 : 40;
+  const idleLimit = loggedIn ? 4 : 3;
   let idle = 0;
-  for (let scrolls = 0; scrolls < 40 && idle < 3; scrolls += 1) {
-    absorbList(await linksOnPage(page), known);
+  for (let scrolls = 0; !reachedStart && scrolls < maxScrolls && idle < idleLimit; scrolls += 1) {
     const matched = matchedPosts(known, since, until);
     state.message = `Lendo o perfil… ${matched.length} ${matched.length === 1 ? 'post' : 'posts'} entre ${formatDateKey(since)} e ${formatDateKey(until)}.`;
     touch();
-    const oldest = oldestDate(known);
-    if (oldest && oldest <= since) break;
-    const grew = await scrollForMore(page);
-    if (grew) idle = 0;
+    const seen = new Set(known.keys());
+    const grew = await scrollForMore(page, known);
+    const added = [...known.values()].filter((post) => !seen.has(post.shortcode));
+    const frontier = oldestDateOf(added);
+    if (frontier && frontier <= since) {
+      reachedStart = true;
+      break;
+    }
+    if (grew || added.length > 0) idle = 0;
     else idle += 1;
   }
 
+  const cap = postCap(loggedIn);
   const matched = matchedPosts(known, since, until);
-  if (matched.length > MAX_POSTS) {
-    state.message = `Achei ${matched.length} posts. Vou tirar print dos ${MAX_POSTS} mais antigos entre ${formatDateKey(since)} e ${formatDateKey(until)}.`;
+  if (matched.length > cap) {
+    state.message = `Achei ${matched.length} posts. Vou tirar print dos ${cap} mais antigos entre ${formatDateKey(since)} e ${formatDateKey(until)}.`;
     touch();
   }
-  const oldest = oldestDate(known);
   return {
-    posts: matched.slice(0, MAX_POSTS),
-    reachedStart: Boolean(oldest && oldest <= since),
+    posts: matched.slice(0, cap),
+    reachedStart,
   };
 }
 
@@ -432,12 +619,18 @@ function absorbList(batch, known) {
   }
 }
 
-function oldestDate(known) {
+function oldestDateOf(posts) {
   let oldest = null;
-  for (const post of known.values()) {
+  for (const post of posts) {
     if (!oldest || post.date < oldest) oldest = post.date;
   }
   return oldest;
+}
+
+function frontierReached(known, since) {
+  const newest = [...known.values()].sort((a, b) => b.ms - a.ms).slice(0, 12);
+  const oldest = oldestDateOf(newest);
+  return Boolean(oldest && oldest <= since);
 }
 
 function matchedPosts(known, since, until) {
@@ -459,16 +652,29 @@ async function linksOnPage(page) {
   });
 }
 
-async function scrollForMore(page) {
-  const before = (await linksOnPage(page)).length;
-  await page.mouse.wheel(0, 2400).catch(() => {});
-  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-  const deadline = Date.now() + 3500;
+async function scrollForMore(page, known) {
+  const before = known.size;
+  await page.mouse.wheel(0, 3200).catch(() => {});
+  await page.evaluate(() => {
+    window.scrollTo(0, document.body.scrollHeight);
+    let best = null;
+    let bestRoom = 0;
+    for (const node of document.querySelectorAll('main, div')) {
+      const room = node.scrollHeight - node.clientHeight;
+      if (room > bestRoom) {
+        best = node;
+        bestRoom = room;
+      }
+    }
+    if (best) best.scrollTop = best.scrollHeight;
+  }).catch(() => {});
+  const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
-    await page.waitForTimeout(350);
-    if ((await linksOnPage(page)).length > before) return true;
+    await page.waitForTimeout(400);
+    absorbList(await linksOnPage(page), known);
+    if (known.size > before) return true;
   }
-  return false;
+  return known.size > before;
 }
 
 async function readProfile(page) {
@@ -501,11 +707,17 @@ async function dismissPopups(page) {
     /somente permitir o essencial/i,
     /decline optional cookies/i,
   ];
-  for (const name of labels) {
-    const button = page.getByRole('button', { name }).first();
-    if (await button.isVisible().catch(() => false)) {
-      await button.click({ timeout: 1000 }).catch(() => {});
+  for (let round = 0; round < 3; round += 1) {
+    let clicked = false;
+    for (const name of labels) {
+      const button = page.getByRole('button', { name }).first();
+      if (await button.isVisible().catch(() => false)) {
+        await button.click({ timeout: 1000 }).catch(() => {});
+        clicked = true;
+        await page.waitForTimeout(300);
+      }
     }
+    if (!clicked) break;
   }
 }
 

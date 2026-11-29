@@ -394,7 +394,7 @@
           <input id="until" name="until" type="date" required>
         </label>
       </div>
-      <p class="hint">Entram os posts dessas duas datas, inclusive. Não usa login do Instagram: lista o perfil público e tira o print pelo embed de cada post. Posts muito antigos o Instagram às vezes não mostra.</p>
+      <p class="hint" id="hint">Entram os posts dessas duas datas, inclusive. Não usa login do Instagram: lista o perfil público e tira o print pelo embed de cada post. Posts muito antigos o Instagram às vezes não mostra.</p>
       <button class="submit" id="submit" type="submit">Buscar posts e tirar prints</button>
     </form>
 
@@ -469,6 +469,9 @@
     fetch('/api/config').then(async (response) => {
       const data = await response.json().catch(() => ({}));
       reveal.hidden = !data.reveal;
+      if (data.igLogin) {
+        document.querySelector('#hint').textContent = 'Entram os posts dessas duas datas, inclusive. A conta do servidor entra no Instagram, lê o feed do período e tira o print de cada post.';
+      }
       if (data.auth && !data.unlocked) {
         gate.hidden = false;
         form.hidden = true;

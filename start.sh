@@ -39,7 +39,7 @@ docker image prune -f --filter "label=project=alice-helper" >/dev/null 2>&1 || t
 echo "Construindo a imagem ${NAME}…"
 docker build -t "$NAME" --label project=alice-helper "$ROOT"
 
-mkdir -p "$ROOT/prints"
+mkdir -p "$ROOT/prints" "$ROOT/.ig-session"
 
 run_args=(
   --name "$NAME"
@@ -51,6 +51,7 @@ run_args=(
   -e HEADLESS=1
   -e NO_OPEN=1
   -v "$ROOT/prints:/app/prints"
+  -v "$ROOT/.ig-session:/app/.ig-session"
 )
 
 if [ -f "$ROOT/.env" ]; then

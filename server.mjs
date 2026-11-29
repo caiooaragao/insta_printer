@@ -7,7 +7,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AlignmentType, Document, ImageRun, Packer, Paragraph } from 'docx';
 import { PDFDocument } from 'pdf-lib';
-import { assertShortcodeDates, parseProfileUrl, printProfilePosts, assertRange, proxyStatus } from './instagram.mjs';
+import sharp from 'sharp';
+import { assertShortcodeDates, parseProfileUrl, printProfilePosts, assertRange, proxyStatus, igAuthStatus } from './instagram.mjs';
+
+sharp.cache(false);
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 const INDEX = path.join(ROOT, 'index.html');
@@ -49,6 +52,7 @@ const server = createServer(async (req, res) => {
         reveal: CAN_REVEAL,
         auth: Boolean(APP_PASSWORD),
         unlocked: isUnlocked(req),
+        igLogin: igAuthStatus().enabled,
       });
       return;
     }
@@ -99,6 +103,12 @@ server.listen(PORT, HOST, () => {
     console.log(`Proxy residencial DataImpulse: ${proxy.server} (país ${proxy.country})`);
   } else {
     console.warn('Sem PROXY_USERNAME/PROXY_PASSWORD. O Instagram vê o IP desta máquina, não o proxy dos EUA.');
+  }
+  const ig = igAuthStatus();
+  if (ig.enabled) {
+    console.log(`Login do Instagram configurado (@${ig.username}). A sessão fica em .ig-session.`);
+  } else {
+    console.warn('Sem IG_USERNAME/IG_PASSWORD. O Instagram só entrega os posts mais recentes do perfil.');
   }
   if (!APP_PASSWORD) {
     console.warn('APP_PASSWORD não definido. Qualquer um com a URL pode disparar buscas neste servidor.');
@@ -300,7 +310,9 @@ async function exportPrints(req, res) {
     paths.push(located.file);
   }
 
+  const started = Date.now();
   const buffer = format === 'pdf' ? await buildPdf(paths) : await buildDocx(paths);
+  console.log(`Export ${format}: ${paths.length} prints, ${Math.round(buffer.length / 1024)} KB, ${Date.now() - started} ms`);
   const username = String(body.username).replace(/[^A-Za-z0-9._-]/g, '') || 'instagram';
   const type = format === 'pdf'
     ? 'application/pdf'
@@ -414,13 +426,6 @@ async function dropFromManifest(dir, file) {
   await writeFile(path.join(dir, 'links.txt'), links.length ? `${links.join('\n')}\n` : '', 'utf8');
 }
 
-function pngSize(bytes) {
-  if (bytes.length >= 24 && bytes.toString('ascii', 12, 16) === 'IHDR') {
-    return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
-  }
-  return { width: 800, height: 1000 };
-}
-
 function fitBox(width, height, maxWidth, maxHeight) {
   let nextWidth = maxWidth;
   let nextHeight = height * (nextWidth / width);
@@ -431,6 +436,37 @@ function fitBox(width, height, maxWidth, maxHeight) {
   return { width: nextWidth, height: nextHeight };
 }
 
+async function mapLimited(items, limit, worker) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  async function run() {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await worker(items[index]);
+    }
+  }
+  const workers = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: workers }, () => run()));
+  return results;
+}
+
+async function loadPrintImage(file, maxWidth, maxHeight) {
+  const meta = await sharp(file).metadata();
+  const width = meta.width || 1;
+  const height = meta.height || 1;
+  const box = fitBox(width, height, maxWidth, maxHeight);
+  let pipeline = sharp(file, { sequentialRead: true }).resize({
+    width: Math.max(1, Math.round(box.width * 2)),
+    height: Math.max(1, Math.round(box.height * 2)),
+    fit: 'inside',
+    withoutEnlargement: true,
+  });
+  if (meta.hasAlpha) pipeline = pipeline.flatten({ background: '#000000' });
+  const data = await pipeline.jpeg({ quality: 84, chromaSubsampling: '4:4:4', progressive: false }).toBuffer();
+  return { data, box };
+}
+
 async function buildPdf(files) {
   const pageWidth = 595.28;
   const pageHeight = 841.89;
@@ -438,14 +474,14 @@ async function buildPdf(files) {
   const gap = 18;
   const maxWidth = pageWidth - margin * 2;
   const maxHeight = pageHeight - margin * 2;
+  const prepared = await mapLimited(files, 2, (file) => loadPrintImage(file, maxWidth, maxHeight));
   const pdf = await PDFDocument.create();
   let page = pdf.addPage([pageWidth, pageHeight]);
   let cursor = pageHeight - margin;
 
-  for (const file of files) {
-    const bytes = await readFile(file);
-    const image = await pdf.embedPng(bytes);
-    const box = fitBox(image.width, image.height, maxWidth, maxHeight);
+  for (const item of prepared) {
+    const image = await pdf.embedJpg(item.data);
+    const box = item.box;
     if (cursor - box.height < margin) {
       page = pdf.addPage([pageWidth, pageHeight]);
       cursor = pageHeight - margin;
@@ -460,24 +496,23 @@ async function buildPdf(files) {
     cursor -= gap;
   }
 
-  return Buffer.from(await pdf.save());
+  return Buffer.from(await pdf.save({ useObjectStreams: false }));
 }
 
 async function buildDocx(files) {
   const maxWidth = 680;
   const maxHeight = 980;
+  const prepared = await mapLimited(files, 2, (file) => loadPrintImage(file, maxWidth, maxHeight));
   const children = [];
-  for (const file of files) {
-    const bytes = await readFile(file);
-    const size = pngSize(bytes);
-    const box = fitBox(size.width, size.height, maxWidth, maxHeight);
+  for (const item of prepared) {
+    const box = item.box;
     children.push(new Paragraph({
       alignment: AlignmentType.CENTER,
       spacing: { after: 280 },
       children: [
         new ImageRun({
-          type: 'png',
-          data: bytes,
+          type: 'jpg',
+          data: item.data,
           transformation: {
             width: Math.max(1, Math.round(box.width)),
             height: Math.max(1, Math.round(box.height)),
