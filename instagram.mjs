@@ -442,8 +442,16 @@ async function ensureLoggedIn(page, context, state, touch) {
     throw proxyBlockedError('A tela de login do Instagram não abriu. O IP do proxy foi limitado.');
   }
   await userField.fill(credentials.username);
-  const passField = page.locator('input[name="password"]').first();
-  await passField.waitFor({ state: 'visible', timeout: 10000 });
+  const passField = page.locator('input[name="pass"]:visible, input[name="password"]:visible, input[type="password"]:visible').first();
+  if (!(await passField.isVisible().catch(() => false))) {
+    const next = page.getByRole('button', { name: /continuar|próximo|avançar|next/i }).first();
+    if (await next.isVisible().catch(() => false)) await next.click().catch(() => {});
+  }
+  try {
+    await passField.waitFor({ state: 'visible', timeout: 10000 });
+  } catch {
+    throw proxyBlockedError('A tela de senha do Instagram não abriu. O IP do proxy foi limitado.');
+  }
   await passField.fill(credentials.password);
   const submit = page.locator('button[type="submit"]').first();
   if (await submit.isVisible().catch(() => false)) await submit.click();
