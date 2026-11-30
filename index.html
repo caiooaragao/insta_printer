@@ -354,6 +354,64 @@
       box-shadow: var(--shadow);
     }
 
+    .verify {
+      position: fixed;
+      inset: 0;
+      z-index: 30;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      background: rgba(46, 18, 63, 0.46);
+    }
+
+    .verify-card {
+      width: min(440px, 100%);
+      padding: 22px 22px 18px;
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      box-shadow: var(--shadow);
+    }
+
+    .verify-card h2 {
+      margin: 0;
+      font-family: Fraunces, Georgia, serif;
+      font-size: 32px;
+      font-weight: 560;
+      letter-spacing: -0.03em;
+      line-height: 1.05;
+    }
+
+    .verify-card .brand {
+      margin: 0 0 8px;
+      color: var(--primary);
+    }
+
+    .verify-card p {
+      margin: 12px 0 0;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+
+    .verify-card form {
+      margin: 16px 0 0;
+      padding: 0;
+      background: transparent;
+      border: 0;
+      border-radius: 0;
+      box-shadow: none;
+    }
+
+    .verify-card .verify-note {
+      color: var(--bad);
+      font-size: 13px;
+    }
+
+    #verify-form button {
+      width: 100%;
+      margin-top: 14px;
+    }
+
     @media (max-width: 860px) {
       .fields { grid-template-columns: 1fr; }
     }
@@ -427,6 +485,22 @@
     <p id="file-note" class="file-note" hidden>Se abrir este arquivo direto do disco, o script não roda. No terminal, dentro da pasta do projeto: <strong>npm start</strong></p>
   </main>
 
+  <div id="verify" class="verify" hidden>
+    <div class="verify-card" role="dialog" aria-modal="true" aria-labelledby="verify-title">
+      <p class="brand">Instagram</p>
+      <h2 id="verify-title">Confirme o login</h2>
+      <p id="verify-text"></p>
+      <form id="verify-form" hidden>
+        <label>
+          <span>Código</span>
+          <input id="verify-code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required>
+        </label>
+        <p id="verify-note" class="verify-note" hidden></p>
+        <button id="verify-submit" type="submit">Enviar código</button>
+      </form>
+    </div>
+  </div>
+
   <script>
     const form = document.querySelector('#form');
     const gate = document.querySelector('#gate');
@@ -448,8 +522,17 @@
     const exportPdf = document.querySelector('#export-pdf');
     const exportDocx = document.querySelector('#export-docx');
     const fileNote = document.querySelector('#file-note');
+    const verify = document.querySelector('#verify');
+    const verifyTitle = document.querySelector('#verify-title');
+    const verifyText = document.querySelector('#verify-text');
+    const verifyForm = document.querySelector('#verify-form');
+    const verifyCode = document.querySelector('#verify-code');
+    const verifyNote = document.querySelector('#verify-note');
+    const verifySubmit = document.querySelector('#verify-submit');
 
     let username = '';
+    let activeJobId = '';
+    let verifyOpen = false;
     let polling = 0;
     let showedGallery = false;
     let dragging = null;
@@ -535,6 +618,7 @@
       showedGallery = false;
       empty.hidden = true;
       toolbar.hidden = true;
+      hideVerify();
       showLoading('Pedindo ao script…');
 
       try {
@@ -699,7 +783,38 @@
       });
     });
 
+    verifyCode.addEventListener('input', () => {
+      const clean = verifyCode.value.replace(/\D/g, '').slice(0, 8);
+      if (verifyCode.value !== clean) verifyCode.value = clean;
+    });
+
+    verifyForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const code = verifyCode.value.replace(/\D/g, '');
+      if (!activeJobId || code.length < 4) return;
+      verifySubmit.disabled = true;
+      verifySubmit.textContent = 'Enviando…';
+      verifyNote.hidden = true;
+      try {
+        const response = await fetch(`/api/jobs/${activeJobId}/code`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || 'Não consegui enviar o código.');
+        verifyCode.value = '';
+        verifySubmit.textContent = 'Código enviado';
+      } catch (error) {
+        verifyNote.hidden = false;
+        verifyNote.textContent = error.message;
+        verifySubmit.disabled = false;
+        verifySubmit.textContent = 'Enviar código';
+      }
+    });
+
     function poll(id) {
+      activeJobId = id;
       window.clearTimeout(polling);
       polling = window.setTimeout(async () => {
         try {
@@ -711,6 +826,7 @@
           else poll(id);
         } catch (error) {
           hideLoading();
+          hideVerify();
           showStatus(error.message, 'bad');
           finishForm();
         }
@@ -720,6 +836,7 @@
     function render(job) {
       username = job.username || '';
       rememberPrintUser(username);
+      syncVerify(job);
       const finished = job.phase === 'done' || job.phase === 'error';
       if (!finished) {
         showLoading(job.message || 'Isso pode levar alguns minutos.');
@@ -859,6 +976,47 @@
     function fileOf(image) {
       const clean = String(image || '').split('?')[0];
       return clean.slice(clean.lastIndexOf('/') + 1);
+    }
+
+    function syncVerify(job) {
+      const kind = job && job.challenge;
+      const finished = !job || job.phase === 'done' || job.phase === 'error';
+      const show = !finished && (kind === 'code' || kind === 'approve' || kind === 'review');
+      if (!show) {
+        hideVerify();
+        return;
+      }
+      verify.hidden = false;
+      verifyTitle.textContent = kind === 'code'
+        ? 'O Instagram pediu um código'
+        : kind === 'approve'
+          ? 'Confirme no aplicativo'
+          : 'Confirme o login';
+      verifyText.textContent = job.message || '';
+      verifyForm.hidden = kind === 'approve';
+      if (job.challengeNote) {
+        verifyNote.hidden = false;
+        verifyNote.textContent = job.challengeNote;
+        verifySubmit.disabled = false;
+        verifySubmit.textContent = 'Enviar código';
+      } else if (!verifySubmit.disabled) {
+        verifyNote.hidden = true;
+      }
+      if (!verifyOpen) {
+        verifyOpen = true;
+        if (kind !== 'approve') verifyCode.focus();
+      }
+    }
+
+    function hideVerify() {
+      verify.hidden = true;
+      verifyForm.hidden = true;
+      verifyOpen = false;
+      verifyCode.value = '';
+      verifyNote.hidden = true;
+      verifyNote.textContent = '';
+      verifySubmit.disabled = false;
+      verifySubmit.textContent = 'Enviar código';
     }
 
     function showLoading(detail) {

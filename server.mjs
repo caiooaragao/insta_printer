@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { AlignmentType, Document, ExternalHyperlink, ImageRun, Packer, Paragraph, TextRun, UnderlineType } from 'docx';
 import { PDFDocument, PDFString, StandardFonts, rgb } from 'pdf-lib';
 import sharp from 'sharp';
-import { assertShortcodeDates, parseProfileUrl, printProfilePosts, assertRange, proxyStatus, igAuthStatus } from './instagram.mjs';
+import { assertShortcodeDates, parseProfileUrl, printProfilePosts, assertRange, proxyStatus, igAuthStatus, submitIgCode } from './instagram.mjs';
 
 sharp.cache(false);
 sharp.concurrency(1);
@@ -76,6 +76,10 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/prints') {
       await startJob(req, res);
+      return;
+    }
+    if (req.method === 'POST' && /^\/api\/jobs\/[0-9a-f-]{36}\/code$/i.test(url.pathname)) {
+      await submitJobCode(req, res, url.pathname.slice('/api/jobs/'.length, -'/code'.length));
       return;
     }
     if (req.method === 'GET' && url.pathname.startsWith('/api/jobs/')) {
@@ -177,6 +181,8 @@ async function startJob(req, res) {
     username: profile.username,
     folder: '',
     posts: [],
+    challenge: null,
+    challengeNote: '',
   };
   jobs.set(job.id, job);
   while (jobs.size > 15) jobs.delete(jobs.keys().next().value);
@@ -193,12 +199,16 @@ async function startJob(req, res) {
       job.username = snapshot.username;
       job.folder = snapshot.folder;
       job.posts = snapshot.posts;
+      job.challenge = snapshot.challenge || null;
+      job.challengeNote = snapshot.challengeNote || '';
       if (snapshot.username) holdPrints(snapshot.username);
     },
   }).catch((error) => {
     console.error(error);
     job.phase = 'error';
     job.message = publicError(error);
+    job.challenge = null;
+    job.challengeNote = '';
   }).finally(async () => {
     const username = profile.username;
     if (releaseAfter.has(username)) {
@@ -238,7 +248,35 @@ function publicJob(job) {
     username: job.username,
     folder: job.folder,
     posts: job.posts,
+    challenge: job.challenge || null,
+    challengeNote: job.challengeNote || '',
   };
+}
+
+async function submitJobCode(req, res, id) {
+  const job = jobs.get(id);
+  if (!job) {
+    sendJson(res, 404, { error: 'Busca não encontrada.' });
+    return;
+  }
+  if (job.phase === 'done' || job.phase === 'error') {
+    sendJson(res, 409, { error: 'Essa busca já terminou.' });
+    return;
+  }
+  if (job.challenge !== 'code' && job.challenge !== 'review') {
+    sendJson(res, 409, { error: 'O Instagram não está pedindo código agora.' });
+    return;
+  }
+  const body = await readJson(req);
+  try {
+    submitIgCode(body.code);
+  } catch (error) {
+    sendJson(res, 400, { error: error.message });
+    return;
+  }
+  job.challengeNote = '';
+  job.message = 'Colocando o código no Instagram…';
+  sendJson(res, 200, { ok: true });
 }
 
 function isUnlocked(req) {

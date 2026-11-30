@@ -104,6 +104,8 @@ export async function printProfilePosts({ profileUrl, since, until, outDir, onUp
     folder: path.relative(ROOT, outDir),
     posts: [],
     approveWaitMs: approveWaitMs(),
+    challenge: null,
+    challengeNote: '',
   };
   const touch = () => onUpdate({
     phase: state.phase,
@@ -111,6 +113,8 @@ export async function printProfilePosts({ profileUrl, since, until, outDir, onUp
     username: state.username,
     folder: state.folder,
     posts: state.posts.map((post) => ({ ...post })),
+    challenge: state.challenge,
+    challengeNote: state.challengeNote,
   });
   touch();
 
@@ -410,18 +414,169 @@ function isLoginPath(href) {
   }
 }
 
-function isCheckpointUrl(href) {
-  return /challenge|two_factor|auth_platform|checkpoint|suspended|accounts\/disabled/i.test(String(href));
+let pendingIgCode = '';
+let submittedIgCode = '';
+
+function instagramPath(href) {
+  try {
+    return new URL(href).pathname;
+  } catch {
+    return String(href || '');
+  }
 }
 
-async function pageText(page) {
-  return page.locator('body').innerText().then((text) => text.slice(0, 4000)).catch(() => '');
+function isCheckpointUrl(href) {
+  const pathName = instagramPath(href);
+  if (/\/(challenge|two_factor|auth_platform|checkpoint|suspended|accounts\/disabled)(\/|$)/i.test(pathName)) return true;
+  try {
+    return /(?:^|[?&])(challenge|checkpoint)=/i.test(new URL(href).search);
+  } catch {
+    return false;
+  }
+}
+
+export function submitIgCode(code) {
+  const clean = String(code || '').replace(/\D/g, '');
+  if (!/^\d{4,8}$/.test(clean)) {
+    throw new Error('O código precisa ter de 4 a 8 dígitos.');
+  }
+  pendingIgCode = clean;
+}
+
+export function classifyLoginScreen({ href = '', text = '', codeField = false, passwordField = false, shownCode = '' } = {}) {
+  const body = String(text || '').replace(/\s+/g, ' ').trim();
+  const pathName = instagramPath(href);
+  if (/\/(suspended|accounts\/disabled)(\/|$)/i.test(pathName) || /conta (foi )?suspens|account (has been )?suspended|desativamos sua conta|we suspended/i.test(body)) {
+    return packScreen('blocked', body);
+  }
+  if (codeField) return packScreen('code', body);
+  if (/senha incorreta|password was incorrect|senha está incorreta|não pertence a uma conta|wasn't a match|não está correta/i.test(body)) {
+    return packScreen('bad-password', body);
+  }
+  if (!isCheckpointUrl(href) && /comportamento automatizado|automated behavior|suspeita de automação|tente novamente mais tarde|try again later/i.test(body)) {
+    return packScreen('automated', body);
+  }
+  if (/codeentry|two_factor/i.test(pathName)) return packScreen('code', body);
+  if (/\/afad(\/|$)/i.test(pathName)) return packScreen('approve', body, shownCode);
+  if (shownCode && /outro dispositivo|another device|no aplicativo|in the app|no outro/i.test(body)) {
+    return packScreen('approve', body, shownCode);
+  }
+  if (/insira o c[oó]digo|digite o c[oó]digo|enter the code|c[oó]digo de (seguran[cç]a|confirma[cç][aã]o)|security code|6 d[ií]gitos|enviamos um c[oó]digo|we sent (you )?a code|authentication code|c[oó]digo do whatsapp|verifica[cç][aã]o em duas/i.test(body)) {
+    return packScreen('code', body);
+  }
+  if (/aprove (o |este )?login|outro dispositivo|another device|confira (suas )?notifica|check your notifications|was this you|aguardando aprova|waiting for approval|abra o aplicativo|open the instagram app|we sent a notification|confirme que [eé] voc[eê]|confirm it'?s you/i.test(body)) {
+    return packScreen('approve', body, shownCode);
+  }
+  if (passwordField && isLoginPath(href)) return packScreen('login', body);
+  if (isCheckpointUrl(href)) return packScreen('review', body);
+  return packScreen('ok', body);
+}
+
+function packScreen(kind, text, shownCode = '') {
+  return { kind, text, shownCode: shownCode || '' };
+}
+
+function isChallengeKind(kind) {
+  return kind === 'code' || kind === 'approve' || kind === 'review';
+}
+
+function throwIfHard(screen) {
+  if (screen.kind === 'bad-password') {
+    throw new Error('O Instagram recusou o login. Confira IG_USERNAME e IG_PASSWORD no .env.');
+  }
+  if (screen.kind === 'automated') {
+    throw new Error('O Instagram bloqueou o login por suspeita de automação. Espere alguns minutos e tente de novo.');
+  }
+  if (screen.kind === 'blocked') {
+    throw new Error('O Instagram bloqueou esta conta ou pediu uma revisão manual.');
+  }
+}
+
+function codeWasRejected(text) {
+  return /c[oó]digo.{0,40}(inv[aá]lido|incorreto|errado|n[aã]o corresponde|expirad)|incorrect.{0,20}code|wrong code|that code (is|'s) (incorrect|wrong)|n[aã]o reconhecemos esse c[oó]digo|check the code and try again/i.test(text);
+}
+
+function describeChallenge(screen) {
+  if (screen.kind === 'code') {
+    return {
+      challenge: 'code',
+      message: 'O Instagram pediu um código. Digite ele aqui que eu coloco na tela de login.',
+    };
+  }
+  if (screen.kind === 'approve') {
+    const code = screen.shownCode ? ` Se o aplicativo pedir, use o código ${screen.shownCode}.` : '';
+    return {
+      challenge: 'approve',
+      message: `O Instagram pediu para confirmar no aplicativo. Abra o Instagram no celular e aceite o aviso de login.${code} O aviso de “dispositivo fez login” não é essa confirmação. Esta janela fecha quando a entrada terminar.`,
+    };
+  }
+  const excerpt = screen.text.replace(/\s+/g, ' ').replace(/["“”]/g, '').trim().slice(0, 140);
+  const quoted = excerpt ? ` A tela diz: “${excerpt}”.` : '';
+  return {
+    challenge: 'review',
+    message: `O Instagram segurou o login.${quoted} Se pediu um código, digite aqui. Se pediu só para confirmar, aceite no aplicativo.`,
+  };
+}
+
+function publishChallenge(state, screen, note, touch) {
+  const described = describeChallenge(screen);
+  const nextNote = note || '';
+  if (state.challenge === described.challenge && state.message === described.message && state.challengeNote === nextNote) return;
+  state.challenge = described.challenge;
+  state.message = described.message;
+  state.challengeNote = nextNote;
+  touch();
+}
+
+async function readLoginScreen(page) {
+  const href = page.url();
+  const info = await page.evaluate(() => {
+    const visible = (el) => {
+      if (!el) return false;
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+    const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 1800);
+    const inputs = [...document.querySelectorAll('input')].filter(visible);
+    const digitBoxes = inputs.filter((input) => input.maxLength === 1).length >= 4;
+    const codeField = digitBoxes || inputs.some((input) => {
+      if ((input.type || '').toLowerCase() === 'password' || input.maxLength === 1) return false;
+      const blob = `${input.name} ${input.id} ${input.autocomplete} ${input.inputMode} ${input.getAttribute('aria-label') || ''} ${input.placeholder || ''}`.toLowerCase();
+      if (/verification|security_code|one-time-code/.test(blob)) return true;
+      return input.inputMode === 'numeric' && /c[oó]digo|code|d[ií]gito/.test(text);
+    });
+    const passwordField = inputs.some((input) => (input.type || '').toLowerCase() === 'password');
+    let shownCode = '';
+    if (!codeField) {
+      for (const el of document.querySelectorAll('span, div, strong, h1, h2, p')) {
+        if (el.children.length) continue;
+        const value = (el.innerText || '').trim();
+        if (/^\d{3}\s\d{3}$/.test(value) || /^\d{6,8}$/.test(value)) {
+          shownCode = value.replace(/\s/g, '');
+          break;
+        }
+      }
+    }
+    return { text, codeField, passwordField, shownCode };
+  }).catch(() => ({ text: '', codeField: false, passwordField: false, shownCode: '' }));
+  return classifyLoginScreen({ href, ...info });
+}
+
+async function sessionReady(page, context) {
+  if (!(await hasInstagramSession(context))) return false;
+  return !isLoginPath(page.url()) && !isCheckpointUrl(page.url());
 }
 
 async function ensureLoggedIn(page, context, state, touch) {
   const credentials = igCredentials();
   if (!credentials) return false;
 
+  pendingIgCode = '';
+  submittedIgCode = '';
+  state.challenge = null;
+  state.challengeNote = '';
   state.phase = 'opening';
   state.message = 'Entrando no Instagram…';
   touch();
@@ -430,9 +585,17 @@ async function ensureLoggedIn(page, context, state, touch) {
     await gotoInstagram(page, 'https://www.instagram.com/');
     await page.waitForTimeout(800);
     await dismissPopups(page);
-    if (await hasInstagramSession(context) && !isLoginPath(page.url()) && !isCheckpointUrl(page.url())) {
+    if (await sessionReady(page, context)) {
       console.log(`Sessão do Instagram reutilizada (@${credentials.username}).`);
       await saveSession(context);
+      return true;
+    }
+    const screen = await readLoginScreen(page);
+    throwIfHard(screen);
+    if (isChallengeKind(screen.kind)) {
+      console.log('A sessão salva caiu numa confirmação do Instagram.');
+      await waitForCheckpoint(page, context, state, touch);
+      await finishLogin(page, context, state, touch, credentials);
       return true;
     }
   }
@@ -467,77 +630,203 @@ async function ensureLoggedIn(page, context, state, touch) {
   const leftLogin = await page.waitForURL((url) => !isLoginPath(url.href), { timeout: 35000 })
     .then(() => true)
     .catch(() => false);
-  const text = await pageText(page);
-  if (/senha incorreta|password was incorrect|senha está incorreta|não pertence a uma conta/i.test(text)) {
-    throw new Error('O Instagram recusou o login. Confira IG_USERNAME e IG_PASSWORD no .env.');
-  }
-  if (/comportamento automatizado|automated behavior|tente novamente mais tarde|try again later/i.test(text)) {
-    throw new Error('O Instagram bloqueou o login por suspeita de automação. Espere alguns minutos e tente de novo.');
-  }
-  if (!leftLogin || isCheckpointUrl(page.url())) {
-    const waitMs = state.approveWaitMs || approveWaitMs();
-    const minutes = Math.max(1, Math.round(waitMs / 60000));
-    state.message = 'O Instagram pediu uma confirmação. Aprove no celular…';
-    touch();
-    console.log(`Aprove o aviso no celular da conta. A espera é de cerca de ${minutes} min.`);
-    console.log('Se pediu um código, no servidor: echo CODIGO > .ig-session/code.txt');
-    console.log('A tela do Instagram fica em .ig-session/checkpoint.png');
-    const approved = await waitForUsableSession(page, context, waitMs);
-    if (!approved) {
-      throw new Error('O Instagram pediu confirmação extra (código ou “foi você?”). Aprove no celular, ou grave o código em .ig-session/code.txt. A tela ficou em .ig-session/checkpoint.png.');
-    }
+  const screen = await readLoginScreen(page);
+  throwIfHard(screen);
+  if (!(await sessionReady(page, context)) && (isChallengeKind(screen.kind) || !leftLogin || isCheckpointUrl(page.url()))) {
+    await waitForCheckpoint(page, context, state, touch);
   }
 
-  await dismissPopups(page);
-  if (!(await hasInstagramSession(context)) || isLoginPath(page.url())) {
-    throw new Error('Não consegui entrar no Instagram com a conta do .env.');
-  }
-  await saveSession(context);
-  console.log(`Login no Instagram ok (@${credentials.username}).`);
+  await finishLogin(page, context, state, touch, credentials);
   return true;
 }
 
-async function waitForUsableSession(page, context, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  let lastNote = 0;
-  while (Date.now() < deadline) {
+async function finishLogin(page, context, state, touch, credentials) {
+  await dismissPopups(page);
+  if (!(await sessionReady(page, context))) {
+    await page.waitForTimeout(1500);
     await dismissPopups(page);
-    if (await hasInstagramSession(context) && !isCheckpointUrl(page.url()) && !isLoginPath(page.url())) {
-      return true;
+  }
+  if (!(await sessionReady(page, context))) {
+    throw new Error('Não consegui entrar no Instagram com a conta do .env.');
+  }
+  state.challenge = null;
+  state.challengeNote = '';
+  state.message = 'Login confirmado. Seguindo…';
+  touch();
+  await saveSession(context);
+  console.log(`Login no Instagram ok (@${credentials.username}).`);
+}
+
+async function waitForCheckpoint(page, context, state, touch) {
+  let deadline = Date.now() + (state.approveWaitMs || approveWaitMs());
+  const loginDeadline = Date.now() + 45000;
+  let lastNote = 0;
+  let announced = '';
+  let probed = false;
+  let awaitingCode = false;
+  let codeNote = '';
+  let sawChallenge = false;
+  let lastScreen = { kind: 'login', text: '', shownCode: '' };
+
+  while (Date.now() < deadline) {
+    await dismissPopups(page, { cookiesOnly: true });
+    if (await sessionReady(page, context)) return;
+
+    let screen = await readLoginScreen(page);
+    throwIfHard(screen);
+    lastScreen = screen;
+
+    if (!probed && screen.kind !== 'code' && await hasInstagramSession(context) && (isCheckpointUrl(page.url()) || isLoginPath(page.url()))) {
+      probed = true;
+      await gotoInstagram(page, 'https://www.instagram.com/');
+      await page.waitForTimeout(700);
+      await dismissPopups(page, { cookiesOnly: true });
+      if (await sessionReady(page, context)) return;
+      screen = await readLoginScreen(page);
+      throwIfHard(screen);
+      lastScreen = screen;
     }
-    await applyCheckpointCode(page);
+
+    if (isChallengeKind(screen.kind)) {
+      sawChallenge = true;
+      if (announced !== screen.kind) {
+        announced = screen.kind;
+        console.log(`Confirmação do Instagram (${screen.kind}): ${page.url()}`);
+        const snippet = screen.text.replace(/\s+/g, ' ').trim().slice(0, 180);
+        if (snippet) console.log(snippet);
+        await saveCheckpointShot(page);
+      }
+      if (submittedIgCode && codeWasRejected(screen.text)) {
+        submittedIgCode = '';
+        pendingIgCode = '';
+        awaitingCode = false;
+        codeNote = 'Esse código não passou. Digite outro.';
+      }
+      if (readPendingCode()) codeNote = '';
+      if (codeNote) {
+        publishChallenge(state, screen, codeNote, touch);
+      } else if (awaitingCode && (screen.kind === 'code' || screen.kind === 'review')) {
+        if (state.challenge !== screen.kind || state.message !== 'Colocando o código no Instagram…' || state.challengeNote) {
+          state.challenge = screen.kind;
+          state.challengeNote = '';
+          state.message = 'Colocando o código no Instagram…';
+          touch();
+        }
+      } else {
+        awaitingCode = false;
+        publishChallenge(state, screen, '', touch);
+      }
+      if (screen.kind !== 'approve') {
+        const typed = await applyCheckpointCode(page, screen.kind);
+        if (typed) {
+          awaitingCode = true;
+          state.challenge = screen.kind;
+          state.challengeNote = '';
+          state.message = 'Colocando o código no Instagram…';
+          touch();
+          if (deadline - Date.now() < 60000) deadline += 90000;
+          await page.waitForTimeout(1200);
+          continue;
+        }
+      }
+    } else if (state.challenge) {
+      state.challenge = null;
+      state.challengeNote = '';
+      state.message = 'Ainda entrando no Instagram…';
+      touch();
+      awaitingCode = false;
+    } else if (!sawChallenge && state.message === 'Entrando no Instagram…' && Date.now() + 45000 - loginDeadline > 8000) {
+      state.message = 'Ainda entrando no Instagram…';
+      touch();
+    }
+
+    if (!sawChallenge && screen.kind === 'login' && Date.now() > loginDeadline) break;
+
     if (Date.now() - lastNote > 15000) {
-      await page.screenshot({ path: path.join(SESSION_DIR, 'checkpoint.png') }).catch(() => {});
       const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-      console.log(`Ainda na confirmação do Instagram. Faltam ${left}s. Aprove no celular ou grave o código em .ig-session/code.txt`);
+      console.log(`Ainda no Instagram (${screen.kind}). Faltam ${left}s.`);
       lastNote = Date.now();
     }
     await page.waitForTimeout(1000);
   }
-  await page.screenshot({ path: path.join(SESSION_DIR, 'checkpoint.png') }).catch(() => {});
-  return false;
+
+  await saveCheckpointShot(page);
+  throw checkpointFailure(lastScreen);
 }
 
-async function applyCheckpointCode(page) {
+function checkpointFailure(screen) {
+  if (screen.kind === 'approve') {
+    return new Error('O Instagram pediu para confirmar no aplicativo e a confirmação não chegou a tempo.');
+  }
+  if (screen.kind === 'code' || screen.kind === 'review') {
+    return new Error('O Instagram pediu um código e o login não foi confirmado a tempo.');
+  }
+  if (screen.kind === 'login') {
+    return new Error('Não consegui entrar no Instagram com a conta do .env. A tela de login não avançou.');
+  }
+  return new Error('Não consegui entrar no Instagram com a conta do .env.');
+}
+
+function readPendingCode() {
+  if (pendingIgCode) return pendingIgCode;
   const file = path.join(SESSION_DIR, 'code.txt');
-  if (!existsSync(file)) return;
+  if (!existsSync(file)) return '';
   const code = readFileSync(file, 'utf8').trim();
-  if (!/^\d{4,8}$/.test(code)) return;
-  const field = page.locator([
-    'input[name="verificationCode"]',
-    'input[name="security_code"]',
-    'input[autocomplete="one-time-code"]',
-    'input[inputmode="numeric"]',
-  ].join(', ')).first();
-  if (!(await field.isVisible().catch(() => false))) return;
-  const current = await field.inputValue().catch(() => '');
-  if (current === code) return;
-  await field.fill(code).catch(() => {});
-  const button = page.getByRole('button', { name: /confirmar|continuar|enviar|verificar|submit|next|avançar/i }).first();
-  if (await button.isVisible().catch(() => false)) await button.click().catch(() => {});
-  else await page.locator('button[type="submit"]').first().click().catch(() => {});
-  writeFileSync(file, '');
+  return /^\d{4,8}$/.test(code) ? code : '';
+}
+
+function clearPendingCode() {
+  pendingIgCode = '';
+  const file = path.join(SESSION_DIR, 'code.txt');
+  if (existsSync(file)) writeFileSync(file, '');
+}
+
+async function applyCheckpointCode(page, kind) {
+  const code = readPendingCode();
+  if (!code || code === submittedIgCode) return false;
+  const typed = await typeVerificationCode(page, code, kind);
+  if (!typed) return false;
+  submittedIgCode = code;
+  clearPendingCode();
   console.log('Código enviado ao Instagram.');
+  return true;
+}
+
+async function typeVerificationCode(page, code, kind) {
+  const boxes = page.locator('input[maxlength="1"]:visible');
+  if (await boxes.count() >= 4) {
+    await boxes.first().click();
+    await page.keyboard.type(code, { delay: 40 });
+    await clickVerificationSubmit(page);
+    return true;
+  }
+  const selectors = [
+    'input[name="verificationCode"]:visible',
+    'input[name="security_code"]:visible',
+    'input[autocomplete="one-time-code"]:visible',
+  ];
+  if (kind === 'code') selectors.push('input[inputmode="numeric"]:visible');
+  const field = page.locator(selectors.join(', ')).first();
+  if (!(await field.isVisible().catch(() => false))) return false;
+  await field.fill('');
+  await field.fill(code);
+  await clickVerificationSubmit(page);
+  return true;
+}
+
+async function clickVerificationSubmit(page) {
+  const button = page.getByRole('button', { name: /confirmar|confirm|verificar|verify|enviar|submit|avançar|^next$/i }).first();
+  if (await button.isVisible().catch(() => false)) {
+    await button.click().catch(() => {});
+    return;
+  }
+  const submit = page.locator('button[type="submit"]:visible').first();
+  if (await submit.isVisible().catch(() => false)) await submit.click().catch(() => {});
+}
+
+async function saveCheckpointShot(page) {
+  await mkdir(SESSION_DIR, { recursive: true }).catch(() => {});
+  await page.screenshot({ path: path.join(SESSION_DIR, 'checkpoint.png') }).catch(() => {});
 }
 
 function buildProxy(withSession = true, country = proxyCountry()) {
@@ -835,16 +1124,17 @@ async function readProfile(page) {
   });
 }
 
-async function dismissPopups(page) {
+async function dismissPopups(page, options = {}) {
   const labels = [
-    /agora não/i,
-    /not now/i,
     /permitir todos os cookies/i,
     /aceitar todos/i,
     /allow all cookies/i,
     /somente permitir o essencial/i,
     /decline optional cookies/i,
   ];
+  if (!options.cookiesOnly) {
+    labels.unshift(/agora não/i, /not now/i);
+  }
   for (let round = 0; round < 3; round += 1) {
     let clicked = false;
     for (const name of labels) {
