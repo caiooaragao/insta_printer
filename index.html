@@ -412,7 +412,7 @@
     <div id="toolbar" class="toolbar" hidden>
       <div class="toolbar-copy">
         <p id="folder"></p>
-        <p class="toolbar-hint">Arraste os cards para mudar a ordem. O PDF e o Word saem nessa sequência, um print embaixo do outro. Os arquivos da pasta saem depois do download ou em 10 minutos sem uso.</p>
+        <p class="toolbar-hint">Arraste os cards para mudar a ordem. O PDF e o Word saem nessa sequência, com o link embaixo de cada print. Os prints ficam guardados até você remover, fazer outra busca, recarregar a página ou passar 1 hora.</p>
       </div>
       <div class="actions">
         <button class="ghost" id="copy-all" type="button">Copiar links</button>
@@ -453,6 +453,29 @@
     let polling = 0;
     let showedGallery = false;
     let dragging = null;
+    const printSessionKey = 'alice-prints-user';
+    let releaseGate = Promise.resolve();
+
+    function readPrintUser() {
+      try { return sessionStorage.getItem(printSessionKey) || ''; } catch { return ''; }
+    }
+
+    function rememberPrintUser(name) {
+      try {
+        if (name) sessionStorage.setItem(printSessionKey, name);
+        else sessionStorage.removeItem(printSessionKey);
+      } catch { /* a aba pode bloquear o armazenamento */ }
+    }
+
+    const staleUser = readPrintUser();
+    if (/^[A-Za-z0-9._]{1,30}$/.test(staleUser)) {
+      rememberPrintUser('');
+      releaseGate = fetch('/api/prints/release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: staleUser }),
+      }).catch(() => {});
+    }
 
     const today = new Intl.DateTimeFormat('en-CA', {
       timeZone: 'America/Sao_Paulo',
@@ -507,6 +530,7 @@
       }
       submit.disabled = true;
       submit.textContent = 'Trabalhando…';
+      await releaseGate;
       results.replaceChildren();
       showedGallery = false;
       empty.hidden = true;
@@ -521,6 +545,7 @@
             url: profileInput.value,
             since: sinceInput.value,
             until: untilInput.value,
+            previous: username,
           }),
         });
         const data = await response.json();
@@ -694,6 +719,7 @@
 
     function render(job) {
       username = job.username || '';
+      rememberPrintUser(username);
       const finished = job.phase === 'done' || job.phase === 'error';
       if (!finished) {
         showLoading(job.message || 'Isso pode levar alguns minutos.');
@@ -711,6 +737,7 @@
 
       showedGallery = true;
       toolbar.hidden = false;
+      results.dataset.user = username;
       folder.textContent = job.folder ? `Arquivos em ${job.folder}` : '';
       for (const post of ready) results.append(createCard(post));
       syncGallery();
@@ -762,8 +789,11 @@
     }
 
     async function downloadExport(format, button, label) {
-      const files = [...results.querySelectorAll('.card')].map((card) => card.dataset.file).filter(Boolean);
-      if (!files.length || !username) return;
+      const cards = [...results.querySelectorAll('.card')].filter((card) => card.dataset.file);
+      const files = cards.map((card) => card.dataset.file);
+      const urls = cards.map((card) => card.dataset.url || '');
+      const name = username || results.dataset.user || '';
+      if (!files.length || !name) return;
       exportPdf.disabled = true;
       exportDocx.disabled = true;
       button.textContent = 'Gerando…';
@@ -771,26 +801,50 @@
         const response = await fetch('/api/export', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, format, files }),
+          body: JSON.stringify({ username: name, format, files, urls }),
         });
-        if (!response.ok) {
+        const type = response.headers.get('content-type') || '';
+        if (type.includes('application/json')) {
           const data = await response.json().catch(() => ({}));
-          throw new Error(data.error || 'Não consegui gerar o arquivo.');
+          if (!response.ok) throw new Error(data.error || 'Não consegui gerar o arquivo.');
+          saveLink(await waitForExport(data.id), `prints-${name}.${format}`);
+        } else {
+          if (!response.ok) throw new Error('Não consegui gerar o arquivo.');
+          const url = URL.createObjectURL(await response.blob());
+          saveLink(url, `prints-${name}.${format}`);
+          setTimeout(() => URL.revokeObjectURL(url), 1500);
         }
-        const blob = await response.blob();
-        const link = document.createElement('a');
-        const url = URL.createObjectURL(blob);
-        link.href = url;
-        link.download = `prints-${username}.${format}`;
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1500);
-        showStatus('Arquivo baixado. Os prints da pasta saem em instantes.', 'ok');
+        showStatus('Arquivo baixado.', 'ok');
       } catch (error) {
-        showStatus(error.message, 'bad');
+        showStatus(error && error.message !== 'Failed to fetch'
+          ? error.message
+          : 'A conexão caiu antes do arquivo ficar pronto. Atualize a página e tente de novo.', 'bad');
       } finally {
         button.textContent = label;
         syncGallery();
       }
+    }
+
+    function saveLink(href, filename) {
+      const link = document.createElement('a');
+      link.href = href;
+      link.download = filename;
+      document.body.append(link);
+      link.click();
+      link.remove();
+    }
+
+    async function waitForExport(id) {
+      const deadline = Date.now() + 3 * 60 * 1000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        const response = await fetch(`/api/exports/${id}`);
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || 'Não consegui gerar o arquivo.');
+        if (data.phase === 'error') throw new Error(data.error || 'Não consegui gerar o arquivo.');
+        if (data.phase === 'done' && data.url) return data.url;
+      }
+      throw new Error('A geração do PDF demorou demais. Tente de novo.');
     }
 
     function syncGallery() {

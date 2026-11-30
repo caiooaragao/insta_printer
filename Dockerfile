@@ -5,7 +5,7 @@ LABEL project=alice-helper
 WORKDIR /app
 COPY package.json package-lock.json ./
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
-RUN npm ci --omit=dev --ignore-scripts
+RUN npm ci --omit=dev --ignore-scripts && npm rebuild sharp
 COPY . .
 
 ENV HOST=0.0.0.0

@@ -103,6 +103,7 @@ export async function printProfilePosts({ profileUrl, since, until, outDir, onUp
     username,
     folder: path.relative(ROOT, outDir),
     posts: [],
+    approveWaitMs: approveWaitMs(),
   };
   const touch = () => onUpdate({
     phase: state.phase,
@@ -117,7 +118,6 @@ export async function printProfilePosts({ profileUrl, since, until, outDir, onUp
   let context;
   let loggedIn = false;
   try {
-    await waitForInstagramLogin();
     const opened = await openInstagram(state, touch);
     browser = opened.browser;
     context = opened.context;
@@ -256,51 +256,6 @@ function publicPostUrl(post) {
 function embedUrl(post) {
   const kind = post.kind === 'reel' ? 'reel' : 'p';
   return `https://www.instagram.com/${kind}/${post.shortcode}/embed/captioned/`;
-}
-
-let pendingLogin = null;
-
-export function warmInstagramSession() {
-  if (!igCredentials()) return Promise.resolve(false);
-  if (!pendingLogin) {
-    pendingLogin = runInstagramWarmup().finally(() => {
-      pendingLogin = null;
-    });
-  }
-  return pendingLogin;
-}
-
-function waitForInstagramLogin() {
-  return pendingLogin || Promise.resolve(false);
-}
-
-async function runInstagramWarmup() {
-  const state = {
-    phase: 'opening',
-    message: 'Entrando no Instagram…',
-    username: '',
-    folder: '',
-    posts: [],
-    approveWaitMs: approveWaitMs(),
-  };
-  let lastMessage = '';
-  const touch = () => {
-    if (!state.message || state.message === lastMessage) return;
-    lastMessage = state.message;
-    console.log(state.message);
-  };
-  let opened;
-  try {
-    opened = await openInstagram(state, touch);
-    console.log('Instagram logado. As próximas buscas reutilizam essa sessão.');
-    return opened.loggedIn;
-  } catch (error) {
-    console.error(error?.message || error);
-    return false;
-  } finally {
-    await opened?.context?.close().catch(() => {});
-    await opened?.browser?.close().catch(() => {});
-  }
 }
 
 function approveWaitMs() {
